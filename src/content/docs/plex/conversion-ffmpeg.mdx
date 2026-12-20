@@ -1,0 +1,883 @@
+---
+title: Conversión con FFmpeg
+description: "Script que recodifica la biblioteca de Plex con FFmpeg: una plantilla por serie o película, remuxeo con mkvmerge, reemplazo del original y registro de lo ya procesado."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+`script.sh` recorre las carpetas de series y películas que tienen plantilla,
+recodifica cada vídeo (MKV, MP4, AVI, TS) con el comando de FFmpeg de esa
+carpeta, remuxea el resultado con `mkvmerge` para dejar bien los metadatos y,
+si así se configura, sustituye el original.
+
+Se lanza desde la raíz de la biblioteca, desligado de la sesión para que siga
+aunque se cierre el SSH:
+
+```bash
+nohup ./script.sh > /dev/null 2>&1 < /dev/null &
+```
+
+## Qué necesita
+
+| Herramienta | Para qué | Si falta |
+| --- | --- | --- |
+| `ffmpeg` | El encodeo | No se convierte nada |
+| `mkvmerge` | Remuxear el resultado | Se omite el remuxeo y se usa el encodeo tal cual |
+| `ffprobe` | Validar el remuxeo por duración | Se valida por tamaño (mínimo 90 %) |
+
+`mkvmerge` viene en el paquete `mkvtoolnix`; `ffprobe`, con `ffmpeg`.
+
+## Cómo funciona
+
+<Steps>
+
+1. **Busca** las carpetas de primer nivel cuyo nombre coincide con una clave de
+   `COMMAND_TEMPLATES`, en orden alfabético, y dentro de cada una los vídeos en
+   orden natural (`sort -V`: `E100` va detrás de `E99`, no de `E10`).
+
+2. **Descarta** lo que ya está hecho: los que figuran en el registro
+   `.processed.list`, los que ya tienen un `.DONE.mkv` o un `.REMUXED.mkv` y
+   los `.IN_PROGRESS.mkv` de una ejecución cortada, que se borran y su original
+   vuelve a la cola.
+
+3. **Encodea** a `<nombre>.IN_PROGRESS.mkv`. Si FFmpeg termina bien, pasa a
+   `<nombre>.DONE.mkv`.
+
+4. **Remuxea** el `.DONE.mkv` con `mkvmerge` a `<nombre>.REMUXED.mkv`.
+
+5. **Finaliza** según `REPLACE_ORIGINAL`: o deja solo el archivo recodificado con
+   el nombre original, o conserva el `.REMUXED.mkv` junto al original.
+
+</Steps>
+
+Los trabajos se lanzan en segundo plano, con un máximo de `MAX_JOBS` a la vez.
+Con `Ctrl+C` o un `kill`, el script detiene los procesos hijos y borra los
+`.IN_PROGRESS.mkv` a medias.
+
+## Configuración
+
+Todo está en las primeras líneas del script:
+
+| Variable | Por defecto | Qué hace |
+| --- | --- | --- |
+| `MAX_JOBS` | `1` | Encodeos simultáneos |
+| `DEBUG_MODE` | `false` | Escribe `debug.log` con el detalle de cada paso |
+| `REPLACE_ORIGINAL` | `true` | Sustituye el original por la versión recodificada |
+| `USE_LEDGER` | `true` | Registra en `.processed.list` lo ya convertido |
+| `REMUX_DURATION_TOLERANCE` | `2` | Segundos de diferencia admitidos al validar el remuxeo |
+| `REMUX_MIN_SIZE_RATIO` | `90` | % mínimo de tamaño, solo si no hay `ffprobe` |
+
+### Reemplazar o conservar el original
+
+- **`REPLACE_ORIGINAL=true`**: el resultado ocupa el lugar del original, siempre
+  con extensión `.mkv` —un `.mp4` o `.avi` se borra—. No se valida el remuxeo y
+  no queda ningún `.DONE` ni `.REMUXED` suelto: si el remuxeo falla, se usa el
+  encodeo directamente.
+- **`REPLACE_ORIGINAL=false`**: el original no se toca y el resultado queda como
+  `.REMUXED.mkv`. El remuxeo se valida comparando la **duración** con
+  `ffprobe`, nunca el tamaño, que cambia de forma legítima al remuxear. Si no
+  cuadra, se descarta y se conserva el `.DONE.mkv` para reintentarlo en la
+  siguiente ejecución.
+
+<Aside type="caution" title="No borres .processed.list">
+Con `REPLACE_ORIGINAL=true` el archivo final se llama igual que el original, así
+que el registro es lo único que distingue un vídeo ya convertido de uno nuevo.
+Sin él, la siguiente ejecución volvería a recodificar toda la biblioteca, cada
+vez con más pérdida.
+</Aside>
+
+## Plantillas por serie o película
+
+Cada entrada de `COMMAND_TEMPLATES` asocia el **nombre exacto de la carpeta** con
+el comando de FFmpeg que se le aplica. Una carpeta sin plantilla no se toca.
+
+```bash
+declare -A COMMAND_TEMPLATES=(
+	["9-1-1 (2018) {tmdb-75219}"]='ffmpeg -i "{input}" \
+		-threads 4 -map 0 -map -0:v:1 \
+		-c:v libx265 -preset medium -crf 23 -vf "scale=1920:1080,eq=contrast=1.03" -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+		-c:a copy \
+		-c:s copy \
+		-y "{progress}"'
+)
+```
+
+- `{input}` y `{progress}` son marcadores del archivo de entrada y de salida.
+  Van **siempre entre comillas dobles**. El script los cambia por variables de
+  entorno antes del `eval`, así que un nombre con comillas, `$` o espacios no
+  rompe el comando.
+- `-map 0 -map -0:v:1` copia todas las pistas menos la segunda de vídeo, que
+  suele ser la carátula incrustada.
+- Audio y subtítulos van con `copy`: solo se recodifica el vídeo.
+
+### Recetas
+
+| Contenido | Códec | CRF | Filtros |
+| --- | --- | --- | --- |
+| La mayoría | `libx265` | 23 | `scale`, `unsharp` suave, `eq=contrast=1.03` |
+| Con ruido o grano | `libx265` | 27 | `hqdn3d=2:2:8:8` antes del escalado |
+| Animación | `libx265` | 32 | Como la mayoría: aguanta un CRF alto |
+| Película en AV1 | `libsvtav1 -preset 4` | 36 | Escalado al formato real, sin bandas |
+| Carreras (F1, MotoGP) | `libx265` | 24–25 | Recorte con `-ss`/`-to` y logo con `overlay` |
+
+Las de carreras recortan el directo con `-ss` y `-to` antes del `-i` y
+superponen un `logo.png` que tiene que estar en la carpeta desde la que se lanza
+el script.
+
+### Detectar bandas negras
+
+Para saber a qué resolución escalar una película con bandas:
+
+```bash
+ffmpeg -i "input.mkv" -vf "eq=brightness=-0.1:saturation=0, cropdetect=60:16:0" -f null -
+```
+
+El `crop=` que repite al final da el alto útil (por ejemplo, `1920:800`).
+
+## Logs
+
+| Archivo | Contenido |
+| --- | --- |
+| `total_process.log` | Resumen de la ejecución; se vacía al arrancar |
+| `debug.log` | Detalle paso a paso, solo con `DEBUG_MODE=true` |
+| `logs/<nombre>.log` | Salida de FFmpeg de cada archivo |
+| `logs/<nombre>.remux.log` | Salida de `mkvmerge` |
+
+La carpeta `logs/` se crea con permisos `775`, grupo `lxd` y `setgid`, para que
+se pueda leer desde el recurso de Samba.
+
+## El script completo
+
+<details>
+<summary>Ver el código de <code>script.sh</code></summary>
+
+```bash title="script.sh"
+#!/bin/bash
+
+###############################################################################
+# SCRIPT DE CONVERSIÓN DE VÍDEOS PARA SERVIDOR PLEX
+#
+# Descripción:
+# Este script procesa archivos de video (MKV, MP4, AVI, TS) aplicando comandos
+# personalizados de FFmpeg según la serie/película a la que pertenezcan.
+#
+# Características principales:
+# - Procesamiento paralelo controlado (MAX_JOBS)
+# - Sistema de logging completo (principal y debug)
+# - Comandos FFmpeg personalizables por serie/película
+# - Opción para reemplazar archivos originales
+# - Manejo de estados (IN_PROGRESS, DONE, REMUXED)
+# - Detección automática de estructura de directorios
+# - Con REPLACE_ORIGINAL=true solo queda el archivo recodeado (sin .DONE)
+# - Con REPLACE_ORIGINAL=false se valida el remuxeo por DURACIÓN (ffprobe)
+# - Registro (ledger) de archivos ya procesados para no repetirlos
+# - Orden alfabético de series y episodios
+#
+###############################################################################
+
+# Configuración básica
+ROOT_DIR="$(pwd)"                          # Directorio raíz de ejecución
+LOG_FILE="$ROOT_DIR/total_process.log"     # Archivo log principal
+DEBUG_FILE="$ROOT_DIR/debug.log"           # Archivo log de depuración
+LOG_DIR="$ROOT_DIR/logs"                   # Directorio para logs individuales
+LEDGER_FILE="$ROOT_DIR/.processed.list"    # Registro de archivos ya procesados
+
+# Crear directorio de logs y establecer permisos para Samba (no crítico si falla)
+mkdir -p "$LOG_DIR"
+chmod 775 "$LOG_DIR" 2>/dev/null
+chown :lxd "$LOG_DIR" 2>/dev/null
+chmod g+s "$LOG_DIR" 2>/dev/null
+
+MAX_JOBS=1                                 # Número máximo de procesos paralelos
+
+# Configuración de comportamiento
+DEBUG_MODE=false                           # Activar/desactivar modo depuración
+REPLACE_ORIGINAL=true                      # Reemplazar archivos originales al finalizar
+USE_LEDGER=true                            # Registrar archivos ya procesados (evita reprocesarlos con REPLACE_ORIGINAL)
+
+# Validación del remuxeo (SOLO se aplica con REPLACE_ORIGINAL=false)
+# Con REPLACE_ORIGINAL=true no se comprueba nada: el resultado sustituye al
+# original y no se conserva ningún .DONE ni .REMUXED.
+# Con REPLACE_ORIGINAL=false sí se valida el remuxeo comparando la duración
+# con ffprobe (nunca por diferencia de tamaño, que cambia de forma legítima);
+# si no hay ffprobe, se exige un porcentaje mínimo de tamaño.
+REMUX_DURATION_TOLERANCE=2                 # Segundos de diferencia admitidos entre origen y remuxeado
+REMUX_MIN_SIZE_RATIO=90                    # % mínimo de tamaño (solo fallback sin ffprobe)
+
+# Plantillas de comandos FFmpeg por serie/película
+# Nota: Usa {input} y {progress} como placeholders que serán reemplazados.
+#       Deben ir SIEMPRE entre comillas dobles en la plantilla: "{input}"
+# Comando lanzar script: nohup ./script.sh > /dev/null 2>&1 < /dev/null &
+# Detectar bandas negras: ffmpeg -i "input.mkv" -vf "eq=brightness=-0.1:saturation=0, cropdetect=60:16:0" -f null -
+
+
+################################
+# Para la mayoría de contenido #
+################################
+
+#["Prueba"]='ffmpeg -i "{input}" \
+#	-threads 4 -map 0 -map -0:v:1 \
+#	-c:v libx265 -preset medium -crf 23 -vf "scale=1920:1080,unsharp=5:5:0.7:5:5:0.5,eq=contrast=1.03" -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+#	-c:a copy \
+#	-c:s copy \
+#	-y "{progress}"'
+
+
+#######################
+# Contenido con ruido #
+#######################
+
+#["24 Horas (2001) {tmdb-1973}"]='ffmpeg -i "{input}" \
+#	-threads 4 -map 0 -map -0:v:1 \
+#	-c:v libx265 -preset medium -crf 27 \
+#	-vf "hqdn3d=2:2:8:8,scale=1920:1080,eq=contrast=1.03" \
+#	-pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+#	-c:a copy \
+#	-c:s copy \
+#	-y "{progress}"'
+
+declare -A COMMAND_TEMPLATES=(
+	
+	["24 Horas (2001) {tmdb-1973}"]='ffmpeg -i "{input}" \
+		-threads 4 -map 0 -map -0:v:1 \
+		-c:v libx265 -preset medium -crf 27 \
+		-vf "hqdn3d=2:2:8:8,scale=1920:1080,eq=contrast=1.03" \
+		-pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+		-c:a copy \
+		-c:s copy \
+		-y "{progress}"'
+	
+	["La chica zurda (2025) {tmdb-999075}"]='ffmpeg -i "{input}" \
+		-threads 4 -map 0 -map -0:v:1 \
+		-c:v libsvtav1 -preset 4 -crf 36 -vf "scale=1920:800,unsharp=5:5:0.7:5:5:0.5,eq=contrast=1.03" -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+		-c:a copy \
+		-c:s copy \
+		-y "{progress}"'
+	
+	["9-1-1 (2018) {tmdb-75219}"]='ffmpeg -i "{input}" \
+		-threads 4 -map 0 -map -0:v:1 \
+		-c:v libx265 -preset medium -crf 23 -vf "scale=1920:1080,eq=contrast=1.03" -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+		-c:a copy \
+		-c:s copy \
+		-y "{progress}"'
+	
+	["Los Simpson (1989) {tmdb-456}"]='ffmpeg -i "{input}" \
+		-threads 4 -map 0 -map -0:v:1 \
+		-c:v libx265 -preset medium -crf 32 -vf "scale=1920:1080,unsharp=5:5:0.7:5:5:0.5,eq=contrast=1.03" -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 \
+		-c:a copy \
+		-c:s copy \
+		-y "{progress}"'
+		
+	# F1 - MotoGP con logo
+	["Race Moet Chandon Belgian Grand Prix"]='ffmpeg -ss 01:59:54 -to 03:55:57 \
+		-i "{input}" \
+        -threads 4 \
+        -i logo.png -filter_complex "[0:v]unsharp=5:5:0.7:5:5:0.5,eq=contrast=1.02,hqdn3d=1.5:1.5:6:6[base];[1:v]scale=121:-1[logo];[base][logo]overlay=W-w-79:36" \
+        -c:v libx265 -preset medium -crf 24 -x265-params fps=50 \
+        -c:a copy \
+        -y "{progress}"'
+    ["MotoGP - S2026E130 - Gran Premio de Aragon (Motorland)"]='ffmpeg -ss 00:00:00 -to 01:01:47 \
+		-i "{input}" \
+        -threads 4 \
+        -i logo.png -filter_complex "[0:v]unsharp=5:5:0.7:5:5:0.5,eq=contrast=1.02,hqdn3d=1.5:1.5:6:6[base];[1:v]scale=121:-1[logo];[base][logo]overlay=W-w-79:36" \
+        -c:v libx265 -preset medium -crf 25 -x265-params fps=50 \
+        -c:a copy \
+        -y "{progress}"'
+	
+)
+
+###############################################################################
+# FUNCIÓN debug
+# Registra mensajes de depuración cuando DEBUG_MODE=true
+# Parámetros:
+#   $1: Mensaje a registrar
+###############################################################################
+debug() {
+    if [ "$DEBUG_MODE" = true ]; then
+        echo -e "$(date '+%Y-%m-%d %H:%M:%S') - DEBUG: $1" >> "$DEBUG_FILE"
+    fi
+}
+
+# Inicialización de archivos de log
+> "$LOG_FILE"                              # Vaciar log principal
+[ "$DEBUG_MODE" = true ] && > "$DEBUG_FILE" # Vaciar log debug si está activo
+
+###############################################################################
+# FUNCIÓN log_message
+# Registra mensajes en log principal y muestra por consola
+# Parámetros:
+#   $1: Mensaje a registrar
+###############################################################################
+log_message() {
+    local msg="$(date '+%Y-%m-%d %H:%M:%S') - $1"
+    echo -e "$msg" >> "$LOG_FILE"
+    echo -e "$msg"                         # Mostrar en consola también
+    debug "$1"                             # Registrar en debug si está activo
+}
+
+###############################################################################
+# FUNCIÓN log_indented
+# Registra mensajes con indentación
+# Parámetros:
+#   $1: Nivel de indentación
+#   $2: Mensaje a registrar
+###############################################################################
+log_indented() {
+    local level=$1
+    local message=$2
+    local tabs=""
+    local i
+
+    # Generar tabs según nivel de indentación
+    for ((i=0; i<level; i++)); do
+        tabs+="\t"
+    done
+
+    log_message "${tabs}${message}"
+}
+
+###############################################################################
+# FUNCIONES ledger_load / ledger_has / ledger_add
+# Registro de archivos ya procesados (rutas relativas a ROOT_DIR).
+# Necesario con REPLACE_ORIGINAL=true: el archivo final conserva el nombre
+# original, así que sin este registro se volvería a recodificar en cada
+# ejecución.
+###############################################################################
+declare -A LEDGER_ENTRIES=()
+
+ledger_load() {
+    [ "$USE_LEDGER" = true ] || return 0
+    [[ -f "$LEDGER_FILE" ]] || return 0
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && LEDGER_ENTRIES["$line"]=1
+    done < "$LEDGER_FILE"
+    debug "Ledger cargado con ${#LEDGER_ENTRIES[@]} entradas"
+}
+
+ledger_has() {
+    [ "$USE_LEDGER" = true ] || return 1
+    [[ -n "${LEDGER_ENTRIES["${1#$ROOT_DIR/}"]}" ]]
+}
+
+ledger_add() {
+    [ "$USE_LEDGER" = true ] || return 0
+    local rel="${1#$ROOT_DIR/}"
+    LEDGER_ENTRIES["$rel"]=1
+    printf '%s\n' "$rel" >> "$LEDGER_FILE"
+    debug "Añadido al ledger: $rel"
+}
+
+###############################################################################
+# FUNCIÓN get_ffmpeg_command
+# Genera el comando FFmpeg completo reemplazando placeholders.
+# Los placeholders se sustituyen por variables de entorno ($FF_INPUT /
+# $FF_OUTPUT) en lugar de por la ruta literal, de modo que nombres con
+# comillas, $, backticks o espacios no rompan el eval posterior.
+# Parámetros:
+#   $1: Nombre de serie/película (clave en COMMAND_TEMPLATES)
+# Retorna:
+#   El comando FFmpeg completo para ejecutar
+###############################################################################
+get_ffmpeg_command() {
+    local template="${COMMAND_TEMPLATES[$1]}"
+
+    debug "Generando comando para: $1"
+    debug "Plantilla original: $template"
+
+    local cmd="${template//\{input\}/\$FF_INPUT}"
+    cmd="${cmd//\{progress\}/\$FF_OUTPUT}"
+
+    debug "Comando generado: $cmd"
+    echo "$cmd"
+}
+
+###############################################################################
+# FUNCIÓN find_files_to_process
+# Busca archivos válidos para procesar en los directorios configurados
+# Retorna:
+#   Lista de archivos a procesar (orden alfabético), sin duplicados ni
+#   archivos ya procesados
+###############################################################################
+find_files_to_process() {
+    local -A processed_files=()   # Diccionario para evitar duplicados
+    local -a series_list=()
+    local series_dir filepath filename base_path remuxed_path original_path progress_path done_path
+
+    debug "Buscando series en COMMAND_TEMPLATES: ${!COMMAND_TEMPLATES[@]}"
+
+    # Procesar las series en orden alfabético
+    mapfile -t series_list < <(printf '%s\n' "${!COMMAND_TEMPLATES[@]}" | LC_ALL=C sort)
+
+    for series_dir in "${series_list[@]}"; do
+        debug "Buscando archivos en: $ROOT_DIR/$series_dir"
+
+        if [[ ! -d "$ROOT_DIR/$series_dir" ]]; then
+            debug "¡Directorio no encontrado!: $ROOT_DIR/$series_dir"
+            continue
+        fi
+
+        # Buscar archivos de video en orden natural (temporadas y episodios).
+        # Se usa `sort -V` para que los números se comparen como números: sin él
+        # el orden alfabético coloca E100 justo detrás de E10, antes que E11.
+        # Se usa -print0 + sustitución de proceso para admitir cualquier nombre de
+        # archivo y para que el diccionario de duplicados no viva en un subshell.
+        while IFS= read -r -d '' filepath; do
+            debug "Archivo encontrado: $filepath"
+            filename="$(basename "$filepath")"
+
+            # Saltar archivos ya marcados como REMUXED
+            if [[ "$filename" == *".REMUXED.mkv" ]]; then
+                debug "Saltando archivo ya remuxeado: $filename"
+                continue
+
+            # Procesar archivos DONE para remuxear
+            elif [[ "$filename" == *".DONE.mkv" ]]; then
+                base_path="${filepath%.DONE.mkv}"
+                remuxed_path="${base_path}.REMUXED.mkv"
+
+                if [[ ! -f "$remuxed_path" ]]; then
+                    debug "Archivo DONE encontrado para remuxear: $filename"
+                    if [[ -z "${processed_files["$filepath"]}" ]]; then
+                        processed_files["$filepath"]=1
+                        echo "$filepath"
+                        debug "Añadiendo a procesar (DONE para remuxear): $filepath"
+                    fi
+                else
+                    debug "Saltando archivo DONE (ya existe REMUXED): $filename"
+                fi
+
+            # Limpiar archivos IN_PROGRESS de ejecuciones previas
+            elif [[ "$filename" == *".IN_PROGRESS.mkv" ]]; then
+                debug "Eliminando archivo IN_PROGRESS: $filename"
+                rm -f "$filepath"
+                original_path="${filepath%.IN_PROGRESS.mkv}.mkv"
+                if [[ -f "$original_path" && -z "${processed_files["$original_path"]}" ]] && ! ledger_has "$original_path"; then
+                    processed_files["$original_path"]=1
+                    echo "$original_path"
+                    debug "Añadiendo a procesar: $original_path"
+                fi
+
+            else
+                original_path="$filepath"
+                progress_path="${original_path%.*}.IN_PROGRESS.mkv"
+                done_path="${original_path%.*}.DONE.mkv"
+                remuxed_path="${original_path%.*}.REMUXED.mkv"
+
+                # Saltar los ya procesados en ejecuciones anteriores (REPLACE_ORIGINAL)
+                if ledger_has "$original_path"; then
+                    debug "Saltando archivo (ya procesado según ledger): $filename"
+                    continue
+                fi
+
+                # Añadir archivo solo si no tiene versión DONE ni REMUXED
+                if [[ ! -f "$done_path" && ! -f "$remuxed_path" && -z "${processed_files["$original_path"]}" ]]; then
+                    processed_files["$original_path"]=1
+                    echo "$original_path"
+                    debug "Añadiendo a procesar (nuevo): $original_path"
+                else
+                    debug "Saltando archivo (ya tiene versión DONE o REMUXED): $filename"
+                fi
+            fi
+        done < <(find "$ROOT_DIR/$series_dir" -type f \( -iname "*.mkv" -o -iname "*.mp4" -o -iname "*.avi" -o -iname "*.ts" \) -print0 2>/dev/null | LC_ALL=C sort -z -V)
+    done
+}
+
+###############################################################################
+# FUNCIÓN get_series_name
+# Extrae el nombre de serie/película de la ruta del archivo
+# Parámetros:
+#   $1: Ruta completa del archivo
+# Retorna:
+#   Nombre de la serie/película detectada
+###############################################################################
+get_series_name() {
+    local filepath="$1"
+    local relative_path="${filepath#$ROOT_DIR/}"
+    local first_dir="${relative_path%%/*}"
+
+    debug "Obteniendo nombre de serie para: $filepath"
+    debug "Ruta relativa: $relative_path"
+    debug "Primer directorio: $first_dir"
+
+    echo "$first_dir"
+}
+
+###############################################################################
+# FUNCIÓN media_duration
+# Devuelve la duración en segundos de un archivo multimedia (requiere ffprobe)
+# Parámetros:
+#   $1: Ruta del archivo
+###############################################################################
+media_duration() {
+    command -v ffprobe >/dev/null 2>&1 || return 1
+    local d
+    d="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" 2>/dev/null)"
+    [[ "$d" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    echo "$d"
+}
+
+###############################################################################
+# FUNCIÓN verify_remux
+# Comprueba que el remuxeo es válido comparando la DURACIÓN, no los bytes.
+# Un remuxeo cambia el tamaño de forma legítima (cabeceras, cues, alineación
+# de clusters), por eso ya NO se descarta por diferencia de tamaño.
+# Parámetros:
+#   $1: Archivo origen
+#   $2: Archivo remuxeado
+# Deja el motivo en VERIFY_REASON
+###############################################################################
+verify_remux() {
+    local src="$1" dst="$2"
+    local src_size dst_size ratio dur_src dur_dst
+
+    src_size="$(stat -c%s "$src" 2>/dev/null || echo 0)"
+    dst_size="$(stat -c%s "$dst" 2>/dev/null || echo 0)"
+
+    if (( dst_size <= 0 )); then
+        VERIFY_REASON="el archivo remuxeado está vacío"
+        return 1
+    fi
+
+    if dur_src="$(media_duration "$src")" && dur_dst="$(media_duration "$dst")"; then
+        if awk -v a="$dur_src" -v b="$dur_dst" -v t="$REMUX_DURATION_TOLERANCE" \
+               'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= t) }'; then
+            VERIFY_REASON="duración correcta (${dur_src}s vs ${dur_dst}s)"
+            return 0
+        fi
+        VERIFY_REASON="duración distinta (origen ${dur_src}s vs remuxeado ${dur_dst}s)"
+        return 1
+    fi
+
+    # Fallback sin ffprobe: control de tamaño por porcentaje
+    if (( src_size <= 0 )); then
+        VERIFY_REASON="no se pudo leer el tamaño del origen"
+        return 1
+    fi
+    ratio=$(( dst_size * 100 / src_size ))
+    if (( ratio < REMUX_MIN_SIZE_RATIO )); then
+        VERIFY_REASON="tamaño sospechoso (${ratio}% del original, mínimo ${REMUX_MIN_SIZE_RATIO}%)"
+        return 1
+    fi
+    VERIFY_REASON="tamaño coherente (${ratio}% del original, sin ffprobe)"
+    return 0
+}
+
+###############################################################################
+# FUNCIÓN remux_file
+# Remuxea un archivo con mkvmerge para corregir metadatos
+# Parámetros:
+#   $1: Ruta del archivo a remuxear (DONE)
+###############################################################################
+remux_file() {
+    local input="$1"
+    local base_path="${input%.*}"  # Elimina la extensión actual
+
+    # Si el archivo de entrada es .DONE.mkv, eliminamos ese sufijo para el output
+    if [[ "$input" == *".DONE.mkv" ]]; then
+        base_path="${base_path%.*}"  # Elimina .DONE adicional
+    fi
+
+    local remuxed_file="${base_path}.REMUXED.mkv"
+
+    # Verificar si ya existe el archivo REMUXED (por si acaso)
+    if [[ -f "$remuxed_file" ]]; then
+        log_indented 1 "ℹ️ Archivo REMUXED ya existe: $(basename "$remuxed_file")"
+        debug "Saltando remuxeo, archivo REMUXED ya existe: $remuxed_file"
+        rm -f "$input"  # Eliminar el archivo DONE redundante
+        return 0
+    fi
+
+    # Sin mkvmerge no hay remuxeo posible: se promociona el DONE a REMUXED
+    # para no dejar archivos .DONE colgando.
+    if ! command -v mkvmerge >/dev/null 2>&1; then
+        log_indented 1 "⚠️ mkvmerge no disponible, se omite el remuxeo: $(basename "$input")"
+        mv "$input" "$remuxed_file" && return 0
+        return 1
+    fi
+
+    local logname="$LOG_DIR/$(basename "${base_path}").remux.log"
+
+    debug "Remuxeando archivo: $input"
+    log_indented 1 "🟢 Iniciando remuxeo: $(basename "$input")"
+
+    mkvmerge -o "$remuxed_file" "$input" > "$logname" 2>&1
+    local ret=$?
+    debug "mkvmerge terminó con código: $ret"
+
+    # mkvmerge: 0 = correcto, 1 = correcto con advertencias, 2 = error
+    if (( ret <= 1 )) && [[ -f "$remuxed_file" ]]; then
+        (( ret == 1 )) && log_indented 2 "ℹ️ mkvmerge terminó con advertencias (ver $logname)"
+
+        # Con REPLACE_ORIGINAL=true no se verifica nada: la idea es quedarse
+        # únicamente con el archivo recodeado, sin dejar copias .DONE.
+        if [ "$REPLACE_ORIGINAL" = true ]; then
+            log_indented 1 "✅ Remuxeo exitoso: $(basename "$remuxed_file")"
+            rm -f "$input"
+            return 0
+        fi
+
+        if verify_remux "$input" "$remuxed_file"; then
+            log_indented 1 "✅ Remuxeo exitoso: $(basename "$remuxed_file")"
+            debug "Verificación de remuxeo OK: $VERIFY_REASON"
+            rm -f "$input"  # Eliminar el archivo de entrada (DONE u original)
+            return 0
+        fi
+
+        log_indented 1 "❌ ERROR: Remuxeo inválido de $(basename "$input")"
+        log_indented 2 "Motivo: $VERIFY_REASON"
+        log_indented 2 "Ver detalles en: $logname"
+        rm -f "$remuxed_file"   # Descartar el remuxeo defectuoso; se conserva el DONE para reintentar
+        return 1
+    fi
+
+    log_indented 1 "❌ ERROR: Falló el remuxeo de $(basename "$input") (Código: $ret)"
+    log_indented 2 "Ver detalles en: $logname"
+    rm -f "$remuxed_file"  # Limpiar archivo parcial si existe
+    return 1
+}
+
+###############################################################################
+# FUNCIÓN finalize_replace
+# Deja SOLO el archivo recodeado con el nombre original (extensión .mkv).
+# Usa el REMUXED si existe y, si el remuxeo no fue posible, el propio DONE,
+# de modo que nunca queden archivos .DONE ni .REMUXED sueltos.
+# Parámetros:
+#   $1: Ruta base (sin extensión)
+#   $2: (opcional) Ruta del archivo original a eliminar
+###############################################################################
+finalize_replace() {
+    local base="$1"
+    local original="$2"
+    local remuxed_file="${base}.REMUXED.mkv"
+    local done_file="${base}.DONE.mkv"
+    local final_file="${base}.mkv"   # El nuevo fichero encodeado tendrá extensión .mkv
+    local source_file=""
+    local ext
+
+    if [[ -f "$remuxed_file" ]]; then
+        source_file="$remuxed_file"
+    elif [[ -f "$done_file" ]]; then
+        source_file="$done_file"
+        log_indented 2 "ℹ️ Sin remuxeo disponible: se conserva el archivo recodeado tal cual"
+    else
+        debug "finalize_replace: no hay archivo de origen para $base"
+        return 1
+    fi
+
+    # Eliminar el original (puede tener otra extensión distinta a .mkv)
+    if [[ -n "$original" && -f "$original" && "$original" != "$final_file" ]]; then
+        rm -f "$original"
+    elif [[ -z "$original" ]]; then
+        for ext in mp4 avi ts; do
+            [[ -f "${base}.${ext}" ]] && rm -f "${base}.${ext}"
+        done
+    fi
+
+    mv -f "$source_file" "$final_file" || return 1
+    rm -f "$done_file" "$remuxed_file" 2>/dev/null   # Por si quedara algún resto
+    log_indented 2 "♻️ Archivo original reemplazado con la versión recodeada"
+    ledger_add "$final_file"                         # Evita reprocesarlo en la próxima ejecución
+    return 0
+}
+
+###############################################################################
+# FUNCIÓN convert_file
+# Procesa un archivo individual aplicando el comando FFmpeg correspondiente
+# Parámetros:
+#   $1: Ruta del archivo a procesar
+###############################################################################
+convert_file() {
+    local input="$1"
+    local base="${input%.*}"  # Nombre base sin extensión
+    local progress="${base}.IN_PROGRESS.mkv"
+    local done_file="${base}.DONE.mkv"
+    local remuxed_file="${base}.REMUXED.mkv"
+    local logname="$LOG_DIR/$(basename "${base}").log"  # Log individual en /logs
+
+    # Verificar si ya está completamente procesado (REMUXED existe)
+    if [[ -f "$remuxed_file" ]]; then
+        log_indented 1 "ℹ️ Archivo REMUXED ya existe para: $(basename "$input")"
+        debug "Archivo REMUXED ya existe: $remuxed_file"
+        return 0
+    fi
+
+    debug "Procesando archivo: $input"
+
+    # Si el archivo ya es un DONE (de una ejecución anterior), procesarlo con remuxeo
+    if [[ "$input" == *".DONE.mkv" ]]; then
+        remux_file "$input"
+        local remux_ret=$?
+
+        # Con REPLACE_ORIGINAL no se deja ningún .DONE atrás
+        if [ "$REPLACE_ORIGINAL" = true ]; then
+            finalize_replace "${input%.DONE.mkv}"
+            return $?
+        fi
+        return $remux_ret
+    fi
+
+    local series_name="$(get_series_name "$input")"
+    debug "Nombre de serie detectado: $series_name"
+
+    # Buscar plantilla para esta serie/película
+    if [[ -n "${COMMAND_TEMPLATES["$series_name"]}" ]]; then
+        debug "Plantilla encontrada para: $series_name"
+        local ffmpeg_command
+        ffmpeg_command="$(get_ffmpeg_command "$series_name")"
+        log_indented 1 "🟣 Iniciando encodeo: $(basename "$input")"
+    else
+        log_indented 1 "⚠️ Saltando: $(basename "$input") (No tiene comando personalizado)"
+        debug "No se encontró plantilla para: $series_name"
+        debug "Plantillas disponibles: ${!COMMAND_TEMPLATES[@]}"
+        return 0
+    fi
+
+    # Marcar como en progreso
+    touch "$progress"
+    debug "Archivo IN_PROGRESS creado: $progress"
+    debug "Ejecutando: $ffmpeg_command (FF_INPUT=$input FF_OUTPUT=$progress)"
+
+    # Ejecutar comando FFmpeg y redirigir output a log individual.
+    # Las rutas viajan por entorno para que el eval no reinterprete caracteres
+    # especiales del nombre de archivo.
+    export FF_INPUT="$input" FF_OUTPUT="$progress"
+    eval "$ffmpeg_command" > "$logname" 2>&1
+    local ret=$?
+    unset FF_INPUT FF_OUTPUT
+    debug "FFmpeg terminó con código: $ret"
+
+    # Manejar resultado de la conversión
+    if [[ $ret -eq 0 ]] && [[ -s "$progress" ]]; then
+        mv "$progress" "$done_file"
+        log_indented 1 "☑️ Encodeo finalizado: $(basename "$input")"
+        debug "Conversión exitosa, archivo movido a DONE"
+
+        # Remuxear el resultado
+        remux_file "$done_file"
+        local remux_ret=$?
+
+        # Si REPLACE_ORIGINAL es true, dejar solo el archivo recodeado.
+        # Aunque el remuxeo falle, el encodeo es válido: se usa el DONE como
+        # resultado final en lugar de dejarlo suelto en el directorio.
+        if [ "$REPLACE_ORIGINAL" = true ]; then
+            debug "Modo REPLACE_ORIGINAL activado"
+            finalize_replace "$base" "$input"
+            return $?
+        fi
+
+        if (( remux_ret != 0 )); then
+            log_indented 2 "⚠️ Se conserva $(basename "$done_file") para reintentar el remuxeo"
+            return 1
+        fi
+        return 0
+    fi
+
+    # Manejar errores
+    rm -f "$progress"
+    log_indented 1 "❌ ERROR: Falló la conversión de $(basename "$input") (Código: $ret)"
+    log_indented 2 "Ver detalles en: $logname"
+    debug "Error en conversión, ver log: $logname"
+    return 1
+}
+
+###############################################################################
+# FUNCIÓN cleanup
+# Limpieza al interrumpir el script (Ctrl+C / kill): detiene los procesos hijos
+# y borra los archivos IN_PROGRESS a medias.
+###############################################################################
+cleanup() {
+    trap - INT TERM
+    log_message "🛑 Interrupción recibida, deteniendo procesos y limpiando temporales..."
+    pkill -P $$ 2>/dev/null
+    local series_dir
+    for series_dir in "${!COMMAND_TEMPLATES[@]}"; do
+        [[ -d "$ROOT_DIR/$series_dir" ]] || continue
+        find "$ROOT_DIR/$series_dir" -type f -name "*.IN_PROGRESS.mkv" -delete 2>/dev/null
+    done
+    exit 130
+}
+
+###############################################################################
+# EJECUCIÓN PRINCIPAL
+#
+# Flujo de trabajo:
+# 1. Inicialización y configuración
+# 2. Búsqueda de archivos a procesar
+# 3. Procesamiento paralelo controlado
+# 4. Finalización y reporte
+###############################################################################
+{
+    trap cleanup INT TERM
+
+    log_message "*********"
+    log_message "🚀 Inicio de ejecución del script"
+    log_message "🫚 Directorio raíz: $ROOT_DIR"
+
+    # Comprobar dependencias
+    command -v ffmpeg   >/dev/null 2>&1 || log_message "⚠️ ffmpeg no está disponible en el PATH"
+    command -v ffprobe  >/dev/null 2>&1 || log_message "⚠️ ffprobe no disponible: el remuxeo se validará por tamaño (mínimo ${REMUX_MIN_SIZE_RATIO}%)"
+    command -v mkvmerge >/dev/null 2>&1 || log_message "⚠️ mkvmerge no disponible: se omitirá el remuxeo"
+
+    ledger_load
+
+    # Mostrar información de depuración si está activo
+    [ "$DEBUG_MODE" = true ] && {
+        debug "MODO DEBUG ACTIVADO"
+        debug "Directorio de trabajo actual: $(pwd)"
+        debug "Contenido de ROOT_DIR:"
+        ls -la "$ROOT_DIR" >> "$DEBUG_FILE"
+    }
+
+    # Mostrar series/películas configuradas
+    if [[ ${#COMMAND_TEMPLATES[@]} -gt 0 ]]; then
+        log_message "🔧 Series/Películas a procesar:"
+        for series in "${!COMMAND_TEMPLATES[@]}"; do
+            log_indented 1 "➡️ $series"
+            log_indented 2 "⬛ ${COMMAND_TEMPLATES[$series]}"
+        done
+    fi
+
+    # Buscar archivos a procesar
+    debug "Buscando archivos a procesar..."
+    files_to_process=()
+    while IFS= read -r file; do
+        files_to_process+=("$file")
+        debug "Archivo añadido a la cola: $file"
+    done < <(find_files_to_process)
+
+    total="${#files_to_process[@]}"
+    log_message "Total de archivos encontrados para procesar: $total"
+    debug "Total de archivos a procesar: $total"
+
+    # Procesamiento paralelo
+    if [[ $total -gt 0 ]]; then
+        log_message "🔄 Iniciando procesos (máximo $MAX_JOBS simultáneos)"
+        debug "Iniciando procesamiento paralelo..."
+
+        for file in "${files_to_process[@]}"; do
+            # Controlar número máximo de jobs paralelos (conteo real, sin desfases)
+            while (( $(jobs -rp | wc -l) >= MAX_JOBS )); do
+                wait -n
+            done
+
+            debug "Iniciando conversión para: $file"
+            convert_file "$file" &  # Ejecutar en segundo plano
+        done
+
+        # Esperar a que terminen todos los procesos
+        debug "Esperando a que terminen todos los jobs..."
+        wait
+        debug "Todos los jobs han terminado"
+    else
+        log_message "ℹ️ No se encontraron archivos para procesar en las series/películas configuradas"
+        debug "No se encontraron archivos para procesar"
+        debug "Directorios buscados: ${!COMMAND_TEMPLATES[@]}"
+    fi
+
+    log_message "Script finalizado correctamente"
+    log_message "*********"
+}
+```
+
+</details>
