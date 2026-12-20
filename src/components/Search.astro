@@ -1,0 +1,293 @@
+---
+/**
+ * Buscador: sustituye al de Starlight, que abre un `<dialog>` a pantalla
+ * completa con la interfaz por defecto de Pagefind.
+ *
+ * Aquí la barra vive en la cabecera y los resultados caen en un panel colgado
+ * justo debajo, sin tapar la página. Se habla directamente con la API de
+ * Pagefind (`/pagefind/pagefind.js`), que el build publica junto al sitio, en
+ * lugar de con `@pagefind/default-ui`: así el marcado es nuestro y se estiliza
+ * con los tokens del tema.
+ *
+ * El índice pesa, así que se carga la primera vez que alguien enfoca la barra,
+ * no en cada visita.
+ */
+import { icon } from './icons.mjs'
+---
+
+<wiki-search class="w-search">
+	<div class="w-search__bar">
+		<span class="w-search__icon" aria-hidden="true" set:html={icon('lupa', 18)} />
+
+		<input
+			class="w-search__input"
+			type="text"
+			role="combobox"
+			aria-expanded="false"
+			aria-controls="w-search-panel"
+			aria-autocomplete="list"
+			aria-label="Buscar en la wiki"
+			placeholder="Buscar en la wiki"
+			autocomplete="off"
+			spellcheck="false"
+		/>
+
+		<kbd class="w-search__kbd" aria-hidden="true"><kbd>Ctrl</kbd><kbd>K</kbd></kbd>
+
+		<button class="w-search__clear" type="button" aria-label="Limpiar búsqueda" hidden>
+			<span set:html={icon('cerrar', 16)} />
+		</button>
+	</div>
+
+	<div class="w-search__panel" id="w-search-panel" role="listbox" aria-label="Resultados" hidden>
+	</div>
+</wiki-search>
+
+<script>
+	interface SubResultado {
+		title: string
+		url: string
+		excerpt: string
+	}
+
+	interface Resultado {
+		url: string
+		excerpt: string
+		meta: { title?: string }
+		sub_results?: SubResultado[]
+	}
+
+	interface Pagefind {
+		init(): Promise<void>
+		debouncedSearch(
+			termino: string,
+			opciones?: unknown,
+			espera?: number
+		): Promise<{ results: { data(): Promise<Resultado> }[] } | null>
+	}
+
+	/** Cuántas páginas se pintan; de cada una, cuántas secciones. */
+	const MAX_PAGINAS = 6
+	const MAX_SECCIONES = 3
+
+	const escapar = (texto: string) =>
+		texto.replace(
+			/[&<>"']/g,
+			(c) =>
+				({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!
+		)
+
+	/**
+	 * Pagefind devuelve el extracto con `<mark>` alrededor de lo que coincide.
+	 * Se escapa todo y luego se devuelven solo esas dos etiquetas: así el
+	 * resaltado funciona sin abrir la puerta a inyectar HTML desde el índice.
+	 */
+	const extracto = (html: string) =>
+		escapar(html).replace(/&lt;mark&gt;/g, '<mark>').replace(/&lt;\/mark&gt;/g, '</mark>')
+
+	class WikiSearch extends HTMLElement {
+		#entrada = this.querySelector<HTMLInputElement>('.w-search__input')!
+		#panel = this.querySelector<HTMLDivElement>('.w-search__panel')!
+		#limpiar = this.querySelector<HTMLButtonElement>('.w-search__clear')!
+		#pagefind: Pagefind | null = null
+		#cargando: Promise<Pagefind | null> | null = null
+		/** Contador de peticiones: descarta respuestas que llegan tarde. */
+		#peticion = 0
+
+		connectedCallback() {
+			this.#entrada.addEventListener('focus', () => {
+				void this.#cargarPagefind()
+				if (this.#entrada.value.trim()) this.#abrir(true)
+			})
+
+			this.#entrada.addEventListener('input', () => {
+				this.#limpiar.hidden = !this.#entrada.value
+				void this.#buscar()
+			})
+
+			this.#entrada.addEventListener('keydown', (evento) => this.#teclado(evento))
+
+			this.#limpiar.addEventListener('click', () => {
+				this.#entrada.value = ''
+				this.#limpiar.hidden = true
+				this.#panel.replaceChildren()
+				this.#abrir(false)
+				this.#entrada.focus()
+			})
+
+			// Clic fuera: se cierra el panel pero se conserva lo escrito.
+			document.addEventListener('click', (evento) => {
+				if (!this.contains(evento.target as Node)) this.#abrir(false)
+			})
+
+			// Ctrl/⌘+K y «/» llevan el foco a la barra desde cualquier sitio.
+			document.addEventListener('keydown', (evento) => {
+				const enCampo =
+					document.activeElement instanceof HTMLInputElement ||
+					document.activeElement instanceof HTMLTextAreaElement
+				const atajo = (evento.ctrlKey || evento.metaKey) && evento.key.toLowerCase() === 'k'
+				if (atajo || (evento.key === '/' && !enCampo)) {
+					evento.preventDefault()
+					this.#entrada.focus()
+					this.#entrada.select()
+				}
+			})
+		}
+
+		get abierto() {
+			return !this.#panel.hidden
+		}
+
+		#abrir(abrir: boolean) {
+			this.#panel.hidden = !abrir
+			this.#entrada.setAttribute('aria-expanded', String(abrir))
+			if (!abrir) this.#marcar(null)
+		}
+
+		async #cargarPagefind() {
+			if (this.#pagefind) return this.#pagefind
+			if (this.#cargando) return this.#cargando
+
+			this.#cargando = (async () => {
+				try {
+					// Ruta absoluta y en tiempo de ejecución: el índice no existe
+					// hasta que se compila, así que Vite no debe tocarla.
+					const modulo = (await import(
+						/* @vite-ignore */ `${import.meta.env.BASE_URL}pagefind/pagefind.js`
+					)) as unknown as Pagefind
+					await modulo.init()
+					this.#pagefind = modulo
+					return modulo
+				} catch {
+					// Pasa en `npm run dev`: el índice solo se genera en el build.
+					this.#aviso('El buscador necesita el sitio compilado.')
+					return null
+				}
+			})()
+
+			return this.#cargando
+		}
+
+		async #buscar() {
+			const termino = this.#entrada.value.trim()
+
+			if (!termino) {
+				this.#panel.replaceChildren()
+				this.#abrir(false)
+				return
+			}
+
+			const pagefind = await this.#cargarPagefind()
+			if (!pagefind) return
+
+			const mia = ++this.#peticion
+			const respuesta = await pagefind.debouncedSearch(termino, undefined, 200)
+
+			// `debouncedSearch` devuelve null si la han cancelado, y una respuesta
+			// lenta no puede pisar a otra más reciente.
+			if (!respuesta || mia !== this.#peticion) return
+
+			const paginas = await Promise.all(
+				respuesta.results.slice(0, MAX_PAGINAS).map((r) => r.data())
+			)
+			if (mia !== this.#peticion) return
+
+			this.#pintar(termino, paginas, respuesta.results.length)
+		}
+
+		#aviso(texto: string) {
+			this.#panel.replaceChildren()
+			const p = document.createElement('p')
+			p.className = 'w-search__vacio'
+			p.textContent = texto
+			this.#panel.append(p)
+			this.#abrir(true)
+		}
+
+		#pintar(termino: string, paginas: Resultado[], total: number) {
+			if (total === 0) {
+				this.#aviso(`Sin resultados para «${termino}».`)
+				return
+			}
+
+			const marcado = paginas
+				.map((pagina) => {
+					const secciones = (pagina.sub_results ?? [])
+						.filter((s) => s.url !== pagina.url)
+						.slice(0, MAX_SECCIONES)
+						.map(
+							(s) => `
+								<a class="w-search__sub" href="${escapar(s.url)}" role="option">
+									<span class="w-search__sub-title">${escapar(s.title)}</span>
+									<span class="w-search__excerpt">${extracto(s.excerpt)}</span>
+								</a>`
+						)
+						.join('')
+
+					return `
+						<div class="w-search__grupo">
+							<a class="w-search__pagina" href="${escapar(pagina.url)}" role="option">
+								${escapar(pagina.meta.title ?? pagina.url)}
+							</a>
+							${secciones}
+						</div>`
+				})
+				.join('')
+
+			const resumen =
+				total > paginas.length
+					? `${total} resultados · se muestran ${paginas.length}`
+					: `${total} ${total === 1 ? 'resultado' : 'resultados'}`
+
+			this.#panel.innerHTML = `<p class="w-search__resumen">${resumen}</p>${marcado}`
+			this.#abrir(true)
+		}
+
+		get #opciones() {
+			return [...this.#panel.querySelectorAll<HTMLAnchorElement>('[role="option"]')]
+		}
+
+		#marcar(elemento: HTMLAnchorElement | null) {
+			for (const opcion of this.#opciones) opcion.classList.remove('esta-activa')
+			if (!elemento) return
+			elemento.classList.add('esta-activa')
+			elemento.scrollIntoView({ block: 'nearest' })
+		}
+
+		#teclado(evento: KeyboardEvent) {
+			if (evento.key === 'Escape') {
+				if (this.abierto) this.#abrir(false)
+				else this.#entrada.blur()
+				return
+			}
+
+			if (evento.key !== 'ArrowDown' && evento.key !== 'ArrowUp' && evento.key !== 'Enter') {
+				return
+			}
+
+			const opciones = this.#opciones
+			if (opciones.length === 0) return
+
+			const activa = opciones.findIndex((o) => o.classList.contains('esta-activa'))
+
+			if (evento.key === 'Enter') {
+				if (activa === -1) return
+				evento.preventDefault()
+				opciones[activa]!.click()
+				return
+			}
+
+			evento.preventDefault()
+			const paso = evento.key === 'ArrowDown' ? 1 : -1
+			const siguiente =
+				activa === -1
+					? paso === 1
+						? 0
+						: opciones.length - 1
+					: (activa + paso + opciones.length) % opciones.length
+			this.#marcar(opciones[siguiente]!)
+		}
+	}
+
+	customElements.define('wiki-search', WikiSearch)
+</script>
