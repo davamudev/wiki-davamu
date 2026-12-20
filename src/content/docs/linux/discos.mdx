@@ -1,0 +1,175 @@
+---
+title: Discos y almacenamiento
+description: Particionar con fdisk, formatear en ext4, montar de forma permanente por UUID y diagnosticar con SMART y badblocks.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+## Particionar y formatear
+
+Suponiendo que el disco nuevo es `/dev/sdX` (compruébalo antes con `lsblk`):
+
+<Steps>
+
+1. Abrir `fdisk` sobre el disco:
+
+   ```bash
+   sudo fdisk /dev/sdX
+   ```
+
+2. Dentro de `fdisk`, responder a las preguntas:
+
+   - `g` — cambia la tabla de particiones a **GPT**. Necesario en discos
+     grandes; MBR se queda corto a partir de 2 TB.
+   - `n` — crea una partición nueva. Los valores por defecto ocupan todo el
+     disco, que es lo habitual.
+   - `w` — escribe los cambios y sale.
+
+3. Dar formato a la partición, ext4:
+
+   ```bash
+   sudo mkfs.ext4 /dev/sdX1
+   ```
+
+</Steps>
+
+<Aside type="danger">
+`mkfs` destruye todo lo que hubiera en la partición. Verifica dos veces la letra
+del disco con `lsblk` antes de ejecutarlo: `/dev/sda` y `/dev/sdb` se parecen
+mucho a las tres de la mañana.
+</Aside>
+
+## Montar
+
+Montaje temporal, para probar:
+
+```bash
+sudo mkdir /mnt/discoX
+sudo mount /dev/sdX1 /mnt/discoX
+```
+
+Montaje permanente, por UUID (que no cambia aunque el disco cambie de letra):
+
+<Steps>
+
+1. Obtener el UUID:
+
+   ```bash
+   blkid
+   # o, más legible:
+   lsblk -f
+   ```
+
+2. Añadir la línea a `/etc/fstab`:
+
+   ```bash
+   sudo nano /etc/fstab
+   ```
+
+   ```txt title="/etc/fstab"
+   UUID=9c6882af-5b4b-44f7-a3a4-7a11903015b0  /mnt/disco1  ext4  defaults  0  2
+   ```
+
+   El formato es
+   `UUID=<uuid>  <punto de montaje>  <sistema de archivos>  <opciones>  <dump>  <fsck>`.
+
+3. Comprobar que funciona:
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo mount -a       # intenta montar todo lo de fstab
+   lsblk               # verifica los puntos de montaje
+   ```
+
+</Steps>
+
+<Aside type="caution">
+Un error en `fstab` puede impedir que el sistema arranque. Comprueba siempre con
+`sudo mount -a` **antes** de reiniciar: si ese comando no da error, el arranque
+tampoco lo dará.
+</Aside>
+
+## SMART: salud del disco
+
+Ver el informe completo:
+
+```bash
+sudo smartctl -a /dev/sdX
+```
+
+Registrar los atributos SMART cada 60 segundos durante una prueba larga, para
+tener histórico y de paso mantener el disco despierto:
+
+```bash
+sudo bash -c 'while true; do smartctl -A /dev/sdX >> smartctl.log; sleep 60; done' &
+```
+
+Tests integrados del disco:
+
+```bash
+sudo smartctl -t short /dev/sdX     # unos minutos
+sudo smartctl -t long  /dev/sdX     # horas, según capacidad
+
+sudo smartctl -c /dev/sdX           # estado del test en curso
+sudo smartctl -l selftest /dev/sdX  # resultados
+sudo smartctl -X /dev/sdX           # cancelar el test en curso
+```
+
+## Badblocks: sectores defectuosos
+
+<Aside type="danger" title="Badblocks en modo escritura borra el disco">
+La opción `-w` sobrescribe **todo** el disco con patrones de prueba. Úsala solo
+en discos vacíos o cuyo contenido ya no importe.
+</Aside>
+
+Rutina completa sobre un disco vacío:
+
+<Steps>
+
+1. Test SMART corto, para descartar lo evidente:
+
+   ```bash
+   sudo smartctl -t short /dev/sdX
+   ```
+
+2. Test SMART largo:
+
+   ```bash
+   sudo smartctl -t long /dev/sdX
+   ```
+
+3. Badblocks en modo escritura, en segundo plano:
+
+   ```bash
+   sudo badblocks -b 8192 -c 4096 -wsv -o badblocks.log /dev/sdX \
+     > badblocks_progress.log 2>&1 &
+   ```
+
+4. Repetir los tests SMART corto y largo al terminar, para ver si el disco ha
+   reasignado sectores durante la prueba.
+
+</Steps>
+
+### Traducir un bloque de badblocks a un sector real
+
+`badblocks` informa en bloques del tamaño que le pasaste con `-b` (8192 bytes
+arriba), pero el disco trabaja en sectores de 4096. Si el log registra el bloque
+`123456`:
+
+```txt
+Bloque 123456 × 8192 bytes = 1.010.204.672 bytes
+1.010.204.672 / 4096        = sector 246912
+```
+
+El error está alrededor del sector `246912`. Para acotarlo, se vuelve a pasar
+badblocks en un rango estrecho, con el tamaño de bloque real del disco:
+
+```bash
+sudo badblocks -b 4096 -c 1024 -wsv -o recheck.log /dev/sdX 246910 246914
+```
+
+<Aside type="note">
+La división se hace entre 4096 porque ese es el tamaño de sector físico del
+disco. Si tu disco usa 512 bytes, divide entre 512. Lo confirmas con
+`sudo smartctl -a /dev/sdX | grep "Sector Size"`.
+</Aside>

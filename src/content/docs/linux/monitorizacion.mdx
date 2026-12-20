@@ -1,0 +1,72 @@
+---
+title: Monitorización
+description: Herramientas para ver qué está pasando en el servidor y cómo fijar los governors de CPU en modo rendimiento.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+## Ver qué está pasando
+
+Monitores interactivos, de menos a más completo:
+
+| Herramienta | Qué aporta |
+| --- | --- |
+| `htop` | Procesos y carga. El mínimo imprescindible |
+| `bashtop` | Vista de CPU, memoria, red y disco en un solo panel |
+| `bpytop` | Reescritura de bashtop en Python, más rápida y configurable |
+| `glances` | Todo lo anterior más sensores, contenedores Docker y modo servidor web |
+
+```bash
+sudo apt install htop bpytop glances
+```
+
+`glances -w` levanta una interfaz web en el puerto 61208, cómoda para consultar
+el servidor desde el móvil sin abrir SSH.
+
+## Inventario del hardware
+
+```bash
+sudo dmidecode                # todo: placa, BIOS, módulos de RAM
+sudo dmidecode -t memory      # solo memoria
+sudo dmidecode -t bios        # versión de BIOS, útil antes de actualizar
+lscpu                         # CPU: núcleos, hilos, caché, flags
+lsblk -f                      # discos, particiones, UUID y puntos de montaje
+```
+
+## Governors de CPU en modo rendimiento
+
+Por defecto Ubuntu usa el governor `powersave`, que mantiene la frecuencia baja.
+Para que los núcleos alcancen su frecuencia máxima bajo carga:
+
+```bash
+sudo apt install cpufrequtils -y
+
+# Aplicar ahora, en todos los núcleos
+for i in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  echo performance | sudo tee "$i"
+done
+
+# Comprobar
+cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+
+# Hacerlo permanente entre reinicios
+echo 'GOVERNOR="performance"' | sudo tee /etc/default/cpufrequtils
+sudo systemctl restart cpufrequtils
+```
+
+<Aside type="caution">
+`performance` sube el consumo y la temperatura en reposo. En un servidor que
+transcodifica a ratos compensa; en uno que está ocioso el 90 % del tiempo,
+`schedutil` es un término medio mejor.
+</Aside>
+
+## Comprobaciones rápidas
+
+```bash
+uptime                       # carga media de 1, 5 y 15 minutos
+free -h                      # memoria y swap
+df -h                        # espacio por sistema de archivos
+sensors                      # temperaturas (requiere lm-sensors)
+journalctl -p err -b         # errores desde el último arranque
+docker stats --no-stream     # CPU y memoria por contenedor
+```

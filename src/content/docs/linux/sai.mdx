@@ -1,0 +1,176 @@
+---
+title: SAI y NUT
+description: Leer el SAI por USB con Network UPS Tools, publicarlo en la red con upsd y consultarlo desde un contenedor.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+Un servidor enchufado a un SAI por USB, lo lee **NUT** (Network UPS Tools),
+en tres piezas: `usbhid-ups` es el driver que habla con el aparato, `upsd` el
+demonio que sirve las variables en el **3493/tcp**, y `upsmon` el vigilante que
+apaga la máquina antes de que la batería se agote. Los dos primeros corren como
+el usuario `nut`, no como `root`. Un ejemplo en un contenedor de docker que pinta 
+un panel con datos del SAI, pinte la batería y avise cuando se va la luz.
+
+## Instalación
+
+<Steps>
+
+1. Instalar el paquete del servidor —trae las tres piezas—:
+
+   ```bash
+   sudo apt install nut-server nut-client
+   ```
+
+2. Comprobar que el kernel ve el SAI. Casi todos los modelos modernos, sea cual
+   sea la marca del rótulo, se presentan con el HID de MGE:
+
+   ```bash
+   lsusb | grep -i ups
+   ```
+
+   ```txt
+   Bus 003 Device 005: ID 0463:0001 MGE UPS Systems UPS
+   ```
+
+3. Declararlo en `ups.conf`. **El nombre entre corchetes es el que usarán todos
+   los clientes**; `port = auto` es el USB, no un puerto de red:
+
+   ```ini title="/etc/nut/ups.conf"
+   [sai]
+     driver = usbhid-ups
+     port = auto
+     desc = "SAI del servidor"
+   ```
+
+4. Ponerlo en modo servidor. Con `MODE=standalone` los servicios arrancan pero
+   `upsd` solo atiende a `127.0.0.1`, y un contenedor no llega:
+
+   ```ini title="/etc/nut/nut.conf"
+   MODE=netserver
+   ```
+
+5. Arrancar y comprobar:
+
+   ```bash
+   sudo systemctl restart nut-server nut-monitor
+   upsc -l       # lista los SAI declarados
+   upsc sai      # vuelca todas las variables
+   ```
+
+</Steps>
+
+## Lo que devuelve
+
+`upsc` es la herramienta de diagnóstico y la que usa cualquier script. Sin más
+argumentos vuelca todo; con una variable detrás, solo esa —que es lo cómodo para
+un script—:
+
+```bash
+upsc sai
+upsc sai ups.status      # OL
+```
+
+| Variable | Significado |
+| --- | --- |
+| `ups.status` | `OL` con corriente, `OB` en batería, `LB` batería baja, `OL CHRG` cargando |
+| `battery.charge` | Porcentaje de batería |
+| `battery.runtime` | Segundos de autonomía estimados con la carga actual |
+| `ups.load` | Porcentaje de la potencia nominal que se está consumiendo |
+| `input.voltage` | Tensión de entrada. Sirve para ver si la red local va sucia |
+
+## Sacarlo del host
+
+Tres cosas, y las tres hacen falta para que un contenedor lo lea.
+
+**1. Que `upsd` escuche fuera del loopback**, y un usuario para `upsmon`. El
+protocolo de consulta **no pide credenciales** —quien llegue al puerto lee las
+variables—, pero sí las pide todo lo que dé órdenes al SAI:
+
+```ini title="/etc/nut/upsd.conf"
+LISTEN 0.0.0.0 3493
+```
+
+```ini title="/etc/nut/upsd.users"
+[monitor]
+  password = UNA_CONTRASEÑA
+  upsmon master
+```
+
+```bash
+sudo chown root:nut /etc/nut/upsd.users
+sudo chmod 640 /etc/nut/upsd.users
+sudo systemctl restart nut-server
+```
+
+<Aside type="caution">
+Esa contraseña va en claro. Por eso el fichero queda en `640` y del grupo `nut`:
+legible por el demonio, no por cualquier usuario de la máquina.
+</Aside>
+
+**2. Cerrar el puerto a lo que no sea Docker.** `LISTEN 0.0.0.0` lo abre a la LAN
+entera, así que se limita y se deniega el resto. El `allow` concreto va **antes**
+que el `deny` general, por el
+[orden de reglas de UFW](/linux/configuracion/#qué-reglas-hacen-falta-y-en-qué-orden):
+
+```bash
+sudo ufw allow from 172.16.0.0/12 to any port 3493 proto tcp   # redes de Docker
+sudo ufw deny 3493/tcp                                         # todo lo demás
+sudo ufw reload
+```
+
+El `/12` cubre todo el rango que reparte Docker, así que vale para cualquier red
+que se cree después sin volver a tocar el cortafuegos.
+
+**3. Darle al contenedor un nombre para el host.** Dentro, `localhost` es el
+propio contenedor:
+
+```yaml title="docker-compose.yml"
+services:
+  bot:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - UPS_HOST=host.docker.internal
+      - UPS_PORT=3493
+      - UPS_NAME=sai
+```
+
+`host-gateway` resuelve a la IP del host en la red de ese contenedor, así que
+**la misma variable vale desde redes distintas** sin averiguar cada gateway.
+`UPS_NAME` tiene que coincidir **exactamente** con el nombre de `ups.conf`.
+
+## Apagado automático
+
+Lo que justifica tener el SAI: que el servidor se apague solo en vez de irse de
+golpe con los discos escribiendo.
+
+```ini title="/etc/nut/upsmon.conf"
+MONITOR sai@localhost 1 monitor UNA_CONTRASEÑA master
+SHUTDOWNCMD "/sbin/shutdown -h +0"
+FINALDELAY 5
+```
+
+El `1` es cuántas fuentes de alimentación le da ese SAI a esta máquina. `master`
+es quien apaga el SAI al final; los demás equipos colgados del mismo van `slave`.
+
+<Aside type="caution">
+`sudo upsmon -c fsd` prueba la secuencia, pero **apaga la máquina de verdad**.
+Para comprobar solo que la configuración se lee bien, `sudo upsmon -c reload` y
+mirar `journalctl -u nut-monitor`.
+</Aside>
+
+## Cuando algo no va
+
+```bash
+journalctl -u nut-server -u nut-monitor -n 50
+```
+
+| Síntoma | Causa habitual |
+| --- | --- |
+| `upsc: Connection refused` | `upsd` parado, o `MODE` no es `netserver` |
+| `Error: Unknown UPS` | El nombre no coincide con el de `ups.conf` |
+| `Driver not connected` | El driver no arrancó: `sudo upsdrvctl start` y mira el error |
+| `Can't claim USB device` | Otro proceso lo tiene cogido, o faltan permisos udev |
+| Funciona en el host, no en el contenedor | Falta `LISTEN`, o el `deny` de UFW va antes que el `allow` |
+| `Init SSL without certificate database` | No es un error: NUT trae SSL sin certificados. Va a stderr, ignóralo en scripts |

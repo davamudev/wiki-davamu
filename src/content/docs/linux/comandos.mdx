@@ -1,0 +1,106 @@
+---
+title: Comandos esenciales
+description: Los comandos que siempre hay que volver a buscar — velocidad de red, directorios grandes, tareas en segundo plano y limpieza de disco.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+## Medir la velocidad de bajada
+
+Descarga un archivo de 100 MB de Hetzner y muestra la velocidad media en bytes
+por segundo, sin escribir nada en disco:
+
+```bash
+curl -L -o /dev/null -w '%{speed_download}\n' https://nbg1-speed.hetzner.com/100MB.bin
+```
+
+## Liberar RAM cacheada
+
+Después de un stress test o un benchmark, para devolver la caché al sistema:
+
+```bash
+sync
+sudo sysctl -w vm.drop_caches=3
+sync
+```
+
+<Aside type="note">
+Esto no «arregla» nada en uso normal: Linux usa la RAM libre como caché a
+propósito y la libera solo cuando algo la necesita. Sirve para medir en limpio,
+no como mantenimiento.
+</Aside>
+
+## Tareas en segundo plano
+
+Lanzar algo que sobreviva al cierre de la terminal —típicamente un `ffmpeg`
+largo—:
+
+```bash
+nohup <comando> &
+```
+
+Así, `nohup` escribe la salida en `nohup.out` del directorio actual. Para que no
+deje rastro ni se quede esperando nada, se desconectan las tres vías:
+
+```bash
+nohup ./script.sh > /dev/null 2>&1 < /dev/null &
+```
+
+| Trozo | Qué hace |
+| --- | --- |
+| `> /dev/null` | Tira la salida normal, en vez de acumularla en `nohup.out` |
+| `2>&1` | Manda también los errores al mismo sitio. **Va después del `>`**: al revés duplica el destino viejo |
+| `< /dev/null` | Le da una entrada vacía. Sin esto, un proceso que lea del teclado se para al cerrar la terminal |
+| `&` | Lo deja en segundo plano y devuelve el prompt |
+
+Ver qué está corriendo:
+
+```bash
+ps aux | grep ffmpeg
+jobs            # solo los trabajos de esta misma sesión
+```
+
+Matarlo:
+
+```bash
+kill <PID>
+kill %3         # el trabajo número 3 de los que lista `jobs`
+```
+
+## Convertir saltos de línea de Windows a Unix
+
+Los `.sh` editados en Windows llegan con `CRLF` y fallan con un
+`bad interpreter` críptico:
+
+```bash
+sudo apt install dos2unix
+dos2unix script.sh
+```
+
+## Liberar espacio en disco
+
+```bash
+# Paquetes huérfanos y sus archivos de configuración
+sudo apt autoremove --purge
+
+# .deb descargados que ya no se pueden instalar
+sudo apt autoclean
+
+# Todos los .deb de /var/cache/apt/archives
+sudo apt clean
+```
+
+Para el espacio que ocupa Docker (imágenes, volúmenes y build cache huérfanos),
+ver [Docker → Uso diario](/docker/uso/#liberar-espacio).
+
+## Chuleta rápida
+
+| Necesito | Comando |
+| --- | --- |
+| Ver espacio por sistema de archivos | `df -h` |
+| Ver qué ocupa una carpeta | `du -sh *` |
+| Puertos a la escucha | `ss -tulpn` |
+| Quién usa un puerto | `sudo lsof -i :32400` |
+| Logs de un servicio | `journalctl -u <servicio> -f` |
+| Últimos arranques | `last reboot` |
+| Temperatura y sensores | `sensors` |

@@ -1,0 +1,172 @@
+---
+title: Configuración del sistema
+description: IP fija con Netplan, reglas de UFW, entornos virtuales de Python y tareas programadas.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+## Red: IP fija con Netplan
+
+La configuración vive en
+`/etc/netplan/`:
+
+```yaml title="/etc/netplan/00-installer-config.yaml"
+network:
+  version: 2
+  ethernets:
+    enp89s0:
+      dhcp4: no
+      addresses:
+        - IP_DEL_HOST/24
+      nameservers:
+        addresses:
+          - 8.8.8.8
+          - 8.8.4.4
+        search: []
+      routes:
+        - to: "default"
+          via: "GATEWAY_DEL_HOST"
+```
+
+Para aplicarla:
+
+```bash
+sudo netplan try     # aplica y revierte solo si no confirmas en 120 s
+sudo netplan apply
+```
+
+<Aside type="caution">
+`netplan apply` sobre una sesión SSH puede dejarte fuera si la configuración es
+incorrecta. `netplan try` revierte automáticamente y es la opción segura cuando
+no tienes acceso físico.
+</Aside>
+
+## Cortafuegos: UFW
+
+Política por defecto: **denegar todo lo que entra**, y abrir puerto por puerto
+solo lo que hace falta. Lo único que se configura aquí es el acceso al propio
+servidor; cada servicio documenta sus puertos en su página.
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp   # SSH, solo LAN
+
+sudo ufw enable
+sudo ufw status numbered
+```
+
+<Aside type="caution">
+Ejecuta el `allow` del 22 **antes** de `ufw enable`. Al revés, la política de
+`deny incoming` corta tu propia sesión SSH en el momento de activar el
+cortafuegos y te quedas fuera hasta que llegues al teclado físico.
+</Aside>
+
+`status numbered` es la forma cómoda de revisar y de borrar reglas después
+(`sudo ufw delete <número>`). Los números **cambian tras cada borrado**, así que
+si vas a quitar varias reglas, bórralas de mayor a menor.
+
+<Aside type="tip">
+Dejar el 22 abierto a `Anywhere` es una invitación a que te machaquen a intentos
+de login. Si necesitas entrar desde fuera, mejor una VPN hacia la LAN que abrir
+SSH a internet.
+</Aside>
+
+### Qué reglas hacen falta y en qué orden
+
+UFW aplica **la primera regla que encaja**. Una regla concreta que restringe el
+origen tiene que ir antes que el `deny` general del mismo puerto, o no entra
+nadie.
+
+Y no basta con abrir el puerto en UFW: **Docker publica sus puertos
+saltándose el cortafuegos**: escribe sus reglas en la cadena `DOCKER` de
+iptables, que se evalúa antes que las de UFW, así que un contenedor con
+`ports:` queda accesible aunque UFW diga lo contrario. Las reglas de esta
+página solo mandan sobre lo que escucha el host directamente. Para restringir
+un puerto publicado por un contenedor hay que escribir en `DOCKER-USER`, que
+Docker deja vacía justo para eso, o no publicar el puerto y dejar el servicio
+detrás del proxy inverso —que es lo que se hace aquí.
+
+Ejemplo de puertos:
+
+| Puerto | Servicio | Dónde está |
+| --- | --- | --- |
+| `22/tcp` | SSH, limitado a la LAN | Aquí arriba |
+| `80`, `443/tcp` | Proxy inverso | [Caddy](/docker/caddy/#reglas-en-el-cortafuegos-ufw) o [Nginx Proxy Manager](/docker/nginx-proxy-manager/#puertos-los-dos-web-abiertos-el-panel-no) |
+| `32400/tcp` | Plex | [Servidor de Plex](/plex/servidor/#reglas-en-el-cortafuegos-ufw) |
+| `139`, `445/tcp` | Samba | [Samba](/docker/samba/#cerrar-el-puerto-en-el-compose-no-en-ufw) |
+| `25565`, `25566-25570`, `8163/tcp` | Minecraft e ItemsAdder | [Pterodactyl](/docker/pterodactyl/#reglas-en-el-cortafuegos-ufw) |
+| `3493/tcp` | SAI por NUT | [SAI y NUT](/linux/sai/#cortafuegos) |
+
+Tras cualquier cambio:
+
+```bash
+sudo ufw reload
+```
+
+
+## Python: entornos virtuales
+
+Los scripts del servidor usan un entorno virtual para no ensuciar el Python del
+sistema.
+
+<Steps>
+
+1. Instalar el paquete que permite crear entornos:
+
+   ```bash
+   sudo apt install python3.12-venv
+   ```
+
+2. Crear el entorno donde vaya el script:
+
+   ```bash
+   python3 -m venv /opt/mi-servicio/venv
+   ```
+
+3. Activarlo, instalar dependencias y trabajar:
+
+   ```bash
+   source /opt/mi-servicio/venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+4. Salir del entorno cuando se termine:
+
+   ```bash
+   deactivate
+   ```
+
+</Steps>
+
+<Aside type="tip">
+En los scripts lanzados por cron no se activa el entorno: se invoca directamente
+el intérprete del venv, `/opt/mi-servicio/venv/bin/python main.py`. Es más fiable
+que depender de que `source` funcione en el shell no interactivo de cron.
+</Aside>
+
+## Firmware
+
+Para ver qué versión tienes ahora mismo:
+
+```bash
+sudo dmidecode -s bios-version
+sudo dmidecode -s bios-release-date
+sudo dmidecode -s system-product-name
+```
+
+Con eso vas a la página de soporte del fabricante y comparas. Actualizar suele
+implicar copiar el `.bin` o el `.cap` a un USB en FAT32 y arrancar la utilidad
+desde la propia BIOS.
+
+<Aside type="caution">
+Una actualización de BIOS interrumpida puede dejar el equipo inservible. Hazla
+con el equipo enchufado a un SAI o al menos a corriente estable, y no la lances
+por SSH: necesitas estar delante con teclado y pantalla.
+</Aside>
+
+<Aside type="note" title="Beelink">
+Hay modelos como el MiniPC Beelink GTi13 que traen versión `GTi12T201`, siguiente `T204`, que resuelve vulnerabilidades de CSME.
+[Descargas de Beelink](https://dr.bee-link.cn/?dir=uploads%2FGTI)
+</Aside>
