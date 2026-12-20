@@ -1,0 +1,153 @@
+---
+/**
+ * Barra lateral: sustituye la de Starlight para poder pintar cada sección con
+ * chip de icono + micro-etiqueta en versales (aprendesql.dev) y un raíl
+ * vertical que marca la página activa (gitbook).
+ *
+ * Starlight entrega el árbol ya resuelto en `starlightRoute.sidebar`; los
+ * metadatos propios (icono, kicker) se recuperan por etiqueta desde
+ * src/sidebar.mjs, que es la única fuente de verdad de la navegación.
+ */
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter'
+import { sectionMeta } from '../sidebar.mjs'
+import { icon } from './icons.mjs'
+
+const { sidebar } = Astro.locals.starlightRoute
+
+/** Aplana un grupo para saber si alguna de sus páginas es la actual. */
+function hasCurrent(entries) {
+	return entries.some((entry) =>
+		entry.type === 'group' ? hasCurrent(entry.entries) : entry.isCurrent
+	)
+}
+---
+
+<nav class="w-sidebar" aria-label="Secciones de la wiki">
+	{
+		sidebar.map((entry) => {
+			if (entry.type !== 'group') {
+				return (
+					<div class="w-group">
+						<ul class="w-group__list">
+							<li>
+								<a
+									class="w-group__link"
+									href={entry.href}
+									aria-current={entry.isCurrent ? 'page' : undefined}
+								>
+									{entry.label}
+								</a>
+							</li>
+						</ul>
+					</div>
+				)
+			}
+
+			const meta = sectionMeta[entry.label] ?? {}
+			const current = hasCurrent(entry.entries)
+
+			return (
+				<div class="w-group" data-current={String(current)}>
+					<div class="w-group__header">
+						<span class="w-group__icon" set:html={icon(meta.icon ?? 'book')} />
+						<span>
+							{meta.kicker && <span class="w-group__kicker">{meta.kicker}</span>}
+							<span class="w-group__label">{entry.label}</span>
+						</span>
+					</div>
+					<ul class="w-group__list">
+						{entry.entries.map((item) => (
+							<li>
+								<a
+									class="w-group__link"
+									href={item.href}
+									aria-current={item.isCurrent ? 'page' : undefined}
+								>
+									{item.label}
+								</a>
+							</li>
+						))}
+					</ul>
+				</div>
+			)
+		})
+	}
+</nav>
+
+<div class="md:sl-hidden">
+	<MobileMenuFooter />
+</div>
+
+{/*
+ * La wiki es HTML estático: cada clic en la barra lateral es una carga de
+ * página entera, y el navegador solo restaura el scroll del documento, no el
+ * de un panel con `overflow`. La barra mide 1420 px contra los 836 del panel,
+ * así que al abrir una nota de las de abajo —Plex, periféricos, descargas— la
+ * navegación volvía arriba y había que bajar otra vez para seguir leyendo por
+ * ahí.
+ *
+ * Se guarda la posición en `sessionStorage` y se repone antes de que la
+ * página se vea. Va `is:inline` para que corra durante el parseo, sin esperar
+ * a ningún módulo: si se aplaza, el salto de arriba a la posición buena se
+ * ve.
+ */}
+<script is:inline>
+	;(() => {
+		const CLAVE = 'w-sidebar-scroll'
+		const panel = document.querySelector('.sidebar-pane')
+		if (!panel) return
+
+		/** Solo cuenta cuando el panel está a la vista y tiene algo que desplazar. */
+		const desplazable = () =>
+			panel.clientHeight > 0 && panel.scrollHeight > panel.clientHeight
+
+		const restaurar = () => {
+			if (!desplazable()) return
+			const guardado = Number(sessionStorage.getItem(CLAVE))
+			if (Number.isFinite(guardado) && guardado > 0) panel.scrollTop = guardado
+
+			// Si la página actual queda fuera de la parte visible —se ha llegado
+			// a ella por un enlace del contenido, no por la barra— manda el
+			// enlace activo: reponer una posición vieja lo dejaría escondido.
+			const activo = panel.querySelector('[aria-current="page"]')
+			if (!activo) return
+			const caja = panel.getBoundingClientRect()
+			const suyo = activo.getBoundingClientRect()
+			if (suyo.top < caja.top || suyo.bottom > caja.bottom) {
+				activo.scrollIntoView({ block: 'center' })
+			}
+		}
+
+		let pendiente = false
+		panel.addEventListener(
+			'scroll',
+			() => {
+				if (pendiente || !desplazable()) return
+				pendiente = true
+				requestAnimationFrame(() => {
+					pendiente = false
+					sessionStorage.setItem(CLAVE, String(panel.scrollTop))
+				})
+			},
+			{ passive: true }
+		)
+
+		restaurar()
+		// El primer intento corre con el panel a medio construir y el navegador
+		// recorta el `scrollTop` al alto que hay en ese momento; los dos de
+		// después lo dejan donde toca.
+		document.addEventListener('DOMContentLoaded', restaurar)
+		window.addEventListener('load', restaurar)
+
+		// En móvil la barra vive en el panel desplegable: mientras está cerrado
+		// no tiene alto y no se puede desplazar, así que se repone al abrirlo.
+		const conmutador = document.querySelector('starlight-menu-button')
+		if (conmutador) {
+			new MutationObserver(() => {
+				if (conmutador.getAttribute('aria-expanded') === 'true') {
+					requestAnimationFrame(restaurar)
+				}
+			}).observe(conmutador, { attributeFilter: ['aria-expanded'] })
+		}
+	})()
+</script>

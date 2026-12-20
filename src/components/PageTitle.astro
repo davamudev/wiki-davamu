@@ -1,0 +1,52 @@
+---
+/**
+ * Cabecera de página: miga de pan + título display + entradilla.
+ *
+ * La miga se deduce de la sección a la que pertenece la URL actual, así que no
+ * hay que declararla en el frontmatter de cada página.
+ *
+ * La portada la pinta igual, pero sin miga: no hay ruta que enseñar cuando ya
+ * estás en la raíz.
+ */
+import { sections } from '../sidebar.mjs'
+
+// Starlight no exporta sus constantes, así que el id del <h1> va literal. Es el
+// destino del SkipLink y el ancla del enlace «volver arriba».
+const PAGE_TITLE_ID = '_top'
+
+const { entry } = Astro.locals.starlightRoute
+const { title, description } = entry.data
+
+const path = Astro.url.pathname
+const isHome = path === '/'
+
+const section = sections.find((candidate) =>
+	candidate.items.some((item) => item.link === path)
+)
+---
+
+<div class="w-page-head">
+	{
+		!isHome && (
+			<nav class="w-breadcrumb" aria-label="Ruta">
+				<a href="/">Wiki</a>
+				{section && (
+					<>
+						<span class="w-breadcrumb__sep" aria-hidden="true">
+							/
+						</span>
+						<a href={section.items[0].link}>{section.label}</a>
+					</>
+				)}
+				<span class="w-breadcrumb__sep" aria-hidden="true">
+					/
+				</span>
+				<span class="w-breadcrumb__current">{title}</span>
+			</nav>
+		)
+	}
+
+	<h1 id={PAGE_TITLE_ID}>{title}</h1>
+
+	{description && <p class="w-page-head__tagline">{description}</p>}
+</div>

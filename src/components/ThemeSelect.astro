@@ -1,0 +1,198 @@
+---
+/**
+ * Conmutador de tema: sustituye el de Starlight, que es un `<select>` nativo.
+ *
+ * El nativo traía tres problemas: el desplegable lo pinta el sistema operativo
+ * (ni radios, ni acento, ni tema oscuro), la etiqueta se recortaba a «Auto…»
+ * porque el ancho venía fijado en `em`, y no había forma de marcar la opción
+ * activa con el naranja de la casa.
+ *
+ * Aquí va un menú propio: pastilla de disparo + tarjeta flotante con las tres
+ * opciones y una marca en la activa. Se conserva el contrato de Starlight —la
+ * clave `starlight-theme` de localStorage y `document.documentElement.dataset
+ * .theme`— para que el `ThemeProvider` del `<head>` siga aplicando el tema
+ * antes del primer pintado y no haya destello.
+ */
+import { icon } from './icons.mjs'
+
+const OPCIONES = [
+	{ valor: 'auto', etiqueta: 'Automático', icono: 'monitor' },
+	{ valor: 'light', etiqueta: 'Claro', icono: 'sun' },
+	{ valor: 'dark', etiqueta: 'Oscuro', icono: 'moon' },
+]
+---
+
+<wiki-theme-select class="w-theme">
+	<button
+		class="w-theme__trigger"
+		type="button"
+		aria-expanded="false"
+		aria-haspopup="menu"
+		aria-label="Tema de la wiki"
+	>
+		{
+			OPCIONES.map((opcion) => (
+				<span
+					class="w-theme__trigger-icon"
+					data-para={opcion.valor}
+					set:html={icon(opcion.icono, 16)}
+				/>
+			))
+		}
+		<span class="w-theme__trigger-label">Tema</span>
+		<span class="w-theme__caret" aria-hidden="true" set:html={icon('chevron', 14)} />
+	</button>
+
+	<div class="w-theme__menu" role="menu" hidden>
+		{
+			OPCIONES.map((opcion) => (
+				<button
+					class="w-theme__option"
+					type="button"
+					role="menuitemradio"
+					aria-checked="false"
+					data-tema={opcion.valor}
+				>
+					<span class="w-theme__option-icon" set:html={icon(opcion.icono, 16)} />
+					<span class="w-theme__option-label">{opcion.etiqueta}</span>
+					<span class="w-theme__option-check" aria-hidden="true" set:html={icon('check', 14)} />
+				</button>
+			))
+		}
+	</div>
+</wiki-theme-select>
+
+<script>
+	type Tema = 'auto' | 'light' | 'dark'
+
+	const ES_TEMA = (valor: string | null): valor is Tema =>
+		valor === 'auto' || valor === 'light' || valor === 'dark'
+
+	/** Lo que hay guardado. Starlight escribe '' cuando el tema es automático. */
+	function temaGuardado(): Tema {
+		try {
+			const valor = localStorage.getItem('starlight-theme')
+			return ES_TEMA(valor) ? valor : 'auto'
+		} catch {
+			return 'auto'
+		}
+	}
+
+	function guardar(tema: Tema) {
+		try {
+			localStorage.setItem('starlight-theme', tema === 'auto' ? '' : tema)
+		} catch {
+			/* Navegación privada: el tema vale para esta pestaña y ya. */
+		}
+	}
+
+	const esquemaDelSistema = () =>
+		matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+
+	class WikiThemeSelect extends HTMLElement {
+		#trigger = this.querySelector<HTMLButtonElement>('.w-theme__trigger')!
+		#menu = this.querySelector<HTMLDivElement>('.w-theme__menu')!
+		#opciones = [...this.querySelectorAll<HTMLButtonElement>('.w-theme__option')]
+		#tema: Tema = temaGuardado()
+
+		connectedCallback() {
+			this.#aplicar(this.#tema, { persistir: false })
+
+			this.#trigger.addEventListener('click', () => this.#alternar(!this.abierto))
+
+			this.#opciones.forEach((opcion) => {
+				opcion.addEventListener('click', () => {
+					this.#aplicar(opcion.dataset.tema as Tema)
+					this.#alternar(false)
+					this.#trigger.focus()
+				})
+			})
+
+			// Flechas para recorrer el menú, Escape y Tab para cerrarlo.
+			this.addEventListener('keydown', (evento) => {
+				if (evento.key === 'Escape' && this.abierto) {
+					evento.stopPropagation()
+					this.#alternar(false)
+					this.#trigger.focus()
+					return
+				}
+				if (evento.key === 'ArrowDown' || evento.key === 'ArrowUp') {
+					evento.preventDefault()
+					if (!this.abierto) return this.#alternar(true)
+					const paso = evento.key === 'ArrowDown' ? 1 : -1
+					const actual = this.#opciones.indexOf(
+						document.activeElement as HTMLButtonElement
+					)
+					const siguiente =
+						(actual + paso + this.#opciones.length) % this.#opciones.length
+					this.#opciones[actual === -1 ? 0 : siguiente]!.focus()
+				}
+			})
+
+			this.addEventListener('focusout', () => {
+				// `focusout` llega antes de que el foco aterrice: se comprueba después.
+				requestAnimationFrame(() => {
+					if (!this.contains(document.activeElement)) this.#alternar(false)
+				})
+			})
+
+			document.addEventListener('click', (evento) => {
+				if (this.abierto && !this.contains(evento.target as Node)) this.#alternar(false)
+			})
+
+			// Con tema automático hay que seguir al sistema mientras la página vive.
+			matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+				if (this.#tema === 'auto') this.#aplicar('auto', { persistir: false })
+			})
+		}
+
+		get abierto() {
+			return this.#trigger.getAttribute('aria-expanded') === 'true'
+		}
+
+		#alternar(abrir: boolean) {
+			this.#trigger.setAttribute('aria-expanded', String(abrir))
+			this.#menu.hidden = !abrir
+			if (abrir) {
+				const activa = this.#opciones.find((o) => o.dataset.tema === this.#tema)
+				;(activa ?? this.#opciones[0])!.focus()
+			}
+		}
+
+		#aplicar(tema: Tema, { persistir = true } = {}) {
+			this.#tema = tema
+			const resuelto = tema === 'auto' ? esquemaDelSistema() : tema
+
+			// Muchas superficies animan `background` y `border-color` para el
+			// hover. Al cambiar de tema esas mismas transiciones se disparan y
+			// las tarjetas tardan en ponerse del color nuevo, así que el cambio
+			// se hace con las transiciones apagadas y se vuelven a encender un
+			// par de fotogramas después, ya con el color final pintado.
+			const raiz = document.documentElement
+			raiz.classList.add('w-sin-transiciones')
+			raiz.dataset.theme = resuelto
+			requestAnimationFrame(() =>
+				requestAnimationFrame(() => raiz.classList.remove('w-sin-transiciones'))
+			)
+
+			this.dataset.tema = tema
+			this.#opciones.forEach((opcion) =>
+				opcion.setAttribute('aria-checked', String(opcion.dataset.tema === tema))
+			)
+			const etiqueta = this.#opciones.find((o) => o.dataset.tema === tema)
+			const texto = etiqueta?.querySelector('.w-theme__option-label')?.textContent
+			const destino = this.#trigger.querySelector('.w-theme__trigger-label')
+			if (destino && texto) destino.textContent = texto
+
+			if (persistir) guardar(tema)
+
+			// Starlight mantiene sus propios selectores sincronizados por aquí.
+			const proveedor = (window as unknown as {
+				StarlightThemeProvider?: { updatePickers?: (tema: string) => void }
+			}).StarlightThemeProvider
+			proveedor?.updatePickers?.(tema)
+		}
+	}
+
+	customElements.define('wiki-theme-select', WikiThemeSelect)
+</script>
