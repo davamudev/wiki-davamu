@@ -1,0 +1,32 @@
+---
+/**
+ * Rejilla de tarjetas de sección para la portada. Se genera a partir de
+ * src/sidebar.mjs, así que añadir una sección al menú la publica aquí también:
+ * no hay dos listas que mantener sincronizadas.
+ */
+import { sections } from '../sidebar.mjs'
+import { icon } from './icons.mjs'
+
+interface Props {
+	/** Etiquetas a omitir. Por defecto se pintan todas. */
+	exclude?: string[]
+}
+
+const { exclude = [] } = Astro.props
+const visible = sections.filter((section) => !exclude.includes(section.label))
+---
+
+<ul class="w-grid not-content">
+	{
+		visible.map((section) => (
+			<li>
+				<a class="w-card" href={section.items[0].link}>
+					<span class="w-card__icon" set:html={icon(section.icon, 22)} />
+					<span class="w-card__kicker">{section.kicker}</span>
+					<span class="w-card__title">{section.label}</span>
+					<p class="w-card__text">{section.summary}</p>
+				</a>
+			</li>
+		))
+	}
+</ul>
