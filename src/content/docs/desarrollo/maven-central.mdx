@@ -1,0 +1,290 @@
+---
+title: Publicar en Maven Central
+description: Guía desde cero para publicar una librería Java con Gradle en Maven Central a través del Central Portal, con firma GPG en Windows.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+Cómo publicar una librería Java (por ejemplo, la API pública de un plugin) en
+**Maven Central**, para que cualquiera la use con solo `mavenCentral()` en su
+build. Todo lo que aparece entre ángulos —`<FINGERPRINT>`, `<usuario>`— es un
+marcador: aquí no hay ninguna clave ni token real.
+
+<Aside type="caution" title="OSSRH ya no existe">
+Desde junio de 2025 no se publica por `s01.oss.sonatype.org` (OSSRH), sino por
+el **Central Portal**, en `central.sonatype.com`. Los tutoriales que hablan de
+*staging repositories* o de `nexus-staging` están desfasados.
+</Aside>
+
+## Qué hace falta
+
+| | |
+| --- | --- |
+| **Dominio propio** | Da el namespace: `tudominio.dev` → `groupId` `dev.tudominio` |
+| **Cuenta en el Central Portal** | Gratuita, con GitHub o con email |
+| **Clave GPG** | Central solo acepta artefactos firmados |
+| **Gradle** | El plugin de publicación exige Gradle 8.13 o superior |
+| **POM completo** | Nombre, descripción, `url`, licencia, desarrollador y `scm` |
+| **Jar de fuentes y de javadoc** | Obligatorios; los genera el plugin |
+
+## Cuenta y namespace
+
+<Steps>
+
+1. Registrarse en `https://central.sonatype.com`.
+
+2. En **Namespaces → Add Namespace**, escribir el namespace invertido del
+   dominio: para `tudominio.dev`, `dev.tudominio`. Debe coincidir con el `group`
+   del proyecto.
+
+3. El portal da una **clave de verificación**. Crear en el DNS del dominio un
+   registro `TXT` con ella como contenido y como nombre **`@`**, el dominio raíz.
+
+4. Pulsar **Verify Namespace** en la tarjeta del namespace. Pasa a *Verification
+   Pending* y, cuando Sonatype lee el registro, a **Verified**. Suele tardar
+   minutos, a veces horas.
+
+5. En **Account → Generate User Token**, generar el usuario y la contraseña de
+   publicación. **No** son los de entrar en la web.
+
+</Steps>
+
+<Aside type="caution" title="El TXT va en la raíz">
+En Cloudflare es fácil ponerle un nombre al registro, como `maven`. Entonces
+queda en `maven.tudominio.dev` y Sonatype no lo encuentra nunca. Se comprueba
+con:
+
+```bash
+nslookup -type=TXT tudominio.dev 1.1.1.1
+```
+
+El registro TXT puede convivir con el del SPF u otros. Una vez verificado el
+namespace, se puede borrar.
+</Aside>
+
+Borrar el namespace y crearlo otra vez **no acelera nada**: genera una clave de
+verificación nueva y obliga a cambiar el DNS. Si en 24 horas sigue pendiente, se
+escribe a `central-support@sonatype.com`.
+
+## Clave GPG
+
+<Steps>
+
+1. Instalar Gpg4win. Trae GnuPG y **Kleopatra**, su interfaz gráfica, que no hace
+   falta para publicar:
+
+   ```powershell
+   winget install --id GnuPG.Gpg4win -e
+   ```
+
+   Después, abrir una terminal **nueva** y comprobar `gpg --version`.
+
+2. Generar la clave: RSA 4096 (o ed25519), con el nombre y el email del autor.
+
+   ```powershell
+   gpg --full-generate-key
+   ```
+
+   Al final pide una **passphrase**, que cifra la clave privada en disco. Debe
+   ser robusta y guardarse en el gestor de contraseñas: no se puede recuperar.
+
+3. Anotar el **fingerprint**: la línea de 40 caracteres bajo `pub`.
+
+   ```powershell
+   gpg --list-keys --keyid-format long
+   ```
+
+4. Subir la clave **pública** a los keyservers. Central la descarga de ahí para
+   verificar las firmas; si no la encuentra, rechaza el deployment.
+
+   ```powershell
+   gpg --keyserver keyserver.ubuntu.com --send-keys <FINGERPRINT>
+   gpg --keyserver keys.openpgp.org --send-keys <FINGERPRINT>
+   ```
+
+   Para confirmarlo, `gpg --keyserver keyserver.ubuntu.com --recv-keys <FINGERPRINT>`
+   debe contestar `unchanged`.
+
+5. Hacer una **copia de seguridad** de la clave privada, fuera del PC: en
+   Kleopatra, botón derecho sobre la clave → *Backup Secret Keys*. Sin ella no
+   se puede volver a firmar con la misma identidad.
+
+</Steps>
+
+La clave pública y la privada son un par con un solo fingerprint: se sube la
+pública y se firma con la privada, siempre con el mismo `<FINGERPRINT>`.
+
+<Aside type="danger" title="El bloque privado no se comparte">
+Lo que empieza por `-----BEGIN PGP PRIVATE KEY BLOCK-----` no se pega en
+ningún chat, captura, issue ni fichero del repositorio. Si se filtra, se revoca
+y se genera otra antes de publicar nada con ella.
+</Aside>
+
+## Credenciales
+
+Van en el `gradle.properties` **del usuario**, `~/.gradle/gradle.properties`
+(en Windows, `C:\Users\<usuario>\.gradle\gradle.properties`), que queda fuera de
+cualquier repositorio:
+
+```ini title="~/.gradle/gradle.properties"
+mavenCentralUsername=<usuario del user token>
+mavenCentralPassword=<contraseña del user token>
+signing.gnupg.keyName=<FINGERPRINT>
+```
+
+- **La passphrase no se escribe en ningún fichero.** Con la firma por `gpg`,
+  si falta `signing.gnupg.passphrase`, `gpg-agent` la pide en una ventana y la
+  recuerda unos minutos. Tampoco se pasa con `-P...`: quedaría en el historial
+  de la terminal.
+- **`keyName` es el fingerprint**, no el nombre de la clave: con un nombre, gpg
+  puede elegir otra clave o fallar si hay varias.
+- **El token también es sensible**: con él, cualquiera podría publicar en el
+  namespace. Se revoca y regenera desde *Account* si se filtra.
+- Nunca en el `gradle.properties` del proyecto, que sí se sube al repositorio.
+
+## Configuración de Gradle
+
+Se usa el plugin `com.vanniktech.maven.publish`, que firma, empaqueta el bundle
+y lo sube por la API del Central Portal. Un `maven { url = ... }` con
+`maven-publish` ya **no sirve** para Central.
+
+```toml title="gradle/libs.versions.toml"
+[versions]
+# 0.36+ exige Gradle 9; en Gradle 8.13-8.x, la 0.35.0.
+mavenPublish = "0.35.0"
+
+[plugins]
+maven-publish = { id = "com.vanniktech.maven.publish", version.ref = "mavenPublish" }
+```
+
+```kotlin title="api/build.gradle.kts"
+import com.vanniktech.maven.publish.JavaLibrary
+import com.vanniktech.maven.publish.JavadocJar
+
+plugins {
+    signing
+    alias(libs.plugins.maven.publish)
+}
+
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
+    coordinates("dev.tudominio", "mi-libreria-api", version.toString())
+    configure(JavaLibrary(JavadocJar.Javadoc(), sourcesJar = true))
+
+    pom {
+        name.set("Mi librería API")
+        description.set("API pública de Mi librería.")
+        url.set("https://docs.tudominio.dev")
+        licenses {
+            license {
+                name.set("MIT License")
+                url.set("https://opensource.org/licenses/MIT")
+            }
+        }
+        developers {
+            developer {
+                id.set("<id>")
+                name.set("<nombre>")
+                email.set("<email>")
+            }
+        }
+        scm {
+            url.set("https://docs.tudominio.dev")
+        }
+    }
+}
+
+signing {
+    useGpgCmd()
+}
+```
+
+- **`signing` hay que aplicarlo a mano** en `plugins { }`. El plugin de vanniktech
+  lo aplica por su cuenta, pero demasiado tarde para que Kotlin DSL genere el
+  bloque `signing { }`: sin esa línea, la build falla con *Unresolved reference:
+  useGpgCmd*.
+- **Sobran `withSourcesJar()` y `withJavadocJar()`**: los jars los crea el
+  plugin, y la tarea del javadoc se llama `plainJavadocJar`, no `javadocJar`.
+- **Con un repositorio privado**, `scm` puede apuntar a la documentación.
+  Central solo comprueba que el campo exista, y un enlace a un repositorio
+  privado deja un 404 a quien llegue desde Central, además de publicar para
+  siempre el nombre del repositorio.
+- **La licencia del jar**: si la librería es MIT, conviene meter el texto de la
+  licencia dentro del jar (`tasks.jar { from("LICENSE") }`), porque la MIT exige
+  acompañar cada copia con el aviso.
+
+## Publicar
+
+<Steps>
+
+1. Probar la firma en local. Pide la passphrase y deja los jars, cada uno con su
+   `.asc`, en `~/.m2/repository/`:
+
+   ```powershell
+   ./gradlew :api:publishToMavenLocal
+   ```
+
+2. Quitar el `-SNAPSHOT` de la versión en el `gradle.properties` del proyecto:
+   `version=1.0.0`.
+
+3. Subir el bundle al Central Portal:
+
+   ```powershell
+   ./gradlew :api:publishToMavenCentral
+   ```
+
+4. En `central.sonatype.com` → **Deployments**, revisar que la validación pasa
+   y pulsar **Publish**. Con `publishAndReleaseToMavenCentral` se publica sin
+   revisión manual.
+
+5. A los 15-30 minutos se puede resolver con `mavenCentral()`. En el buscador de
+   search.maven.org tarda unas horas más en aparecer.
+
+</Steps>
+
+<Aside type="caution" title="Lo publicado no se puede cambiar">
+Una versión publicada en Maven Central no se borra ni se sobrescribe. Cualquier
+corrección, incluida la del POM o la de la licencia, exige una versión nueva.
+</Aside>
+
+Quien use la librería solo necesita:
+
+```kotlin title="build.gradle.kts"
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    compileOnly("dev.tudominio:mi-libreria-api:1.0.0")
+}
+```
+
+## Problemas frecuentes
+
+| Síntoma | Causa | Solución |
+| --- | --- | --- |
+| El namespace no se verifica nunca | El TXT está en un subdominio | Nombre del registro `@` y comprobar con `nslookup` |
+| `A problem occurred starting process 'command 'gpg.exe''` | La terminal o el IDE se abrió antes de instalar Gpg4win y tiene el PATH antiguo | Cerrar el IDE entero, `./gradlew --stop` y reintentar; o `signing.gnupg.executable=C:/Program Files/GnuPG/bin/gpg.exe` |
+| `gpg: sending fd ... to keyboxd: Input/output error` | GnuPG 2.4+ guarda las públicas en `keyboxd`, que falla cuando gpg lo lanza Java en Windows | Volver al llavero clásico (ver abajo) |
+| `Unresolved reference: useGpgCmd` | Falta `signing` en `plugins { }` | Añadirlo antes del plugin de vanniktech |
+| `task 'javadocJar' not found` | El plugin la llama de otra forma | `plainJavadocJar` |
+| El plugin no se aplica | Versión 0.36+ con Gradle 8 | Usar la 0.35.0 o subir a Gradle 9 |
+| Deployment rechazado por el POM | Falta `url` o `scm` | Rellenar los dos en `pom { }` |
+| Deployment rechazado por la firma | La clave pública no está en los keyservers | `--send-keys` a `keyserver.ubuntu.com` |
+
+### Salir de keyboxd en Windows
+
+GnuPG 2.4 y posteriores activan `keyboxd` con la línea `use-keyboxd` de
+`%APPDATA%\gnupg\common.conf`. Para volver a `pubring.kbx` se exportan las
+claves públicas, se quita esa línea y se importan de nuevo. **La clave privada
+no se toca**: vive en `private-keys-v1.d` y la gestiona `gpg-agent`.
+
+```powershell
+gpg --armor --export --output "$env:TEMP\pub.asc"
+$conf = "$env:APPDATA\gnupg\common.conf"
+(Get-Content $conf) | Where-Object { $_ -notmatch '^\s*use-keyboxd' } | Set-Content $conf -Encoding ascii
+gpgconf --kill all
+gpg --import "$env:TEMP\pub.asc"
+gpg --list-secret-keys --keyid-format long   # debe salir la clave como sec … [ultimate]
+```
