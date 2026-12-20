@@ -1,0 +1,203 @@
+---
+title: Nginx Proxy Manager
+description: Proxy inverso con panel web y certificados de Let's Encrypt, incluido el reto DNS de Cloudflare.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+Nginx Proxy Manager (NPM) es un Nginx con interfaz web encima. Frente a
+[Caddy](/docker/caddy/) gana en comodidad —se configura desde el navegador— y
+pierde en que la configuración no queda en un archivo versionable.
+
+<Aside type="note">
+**El proxy en uso es [Caddy](/docker/caddy/), no este.** NPM está instalado pero
+parado, y esta página se conserva porque estuvo delante de Pterodactyl. Los dos
+publican el 80 y el 443, así que **levantar NPM tumba a Caddy** y con él todos
+los sitios. El [cuadro comparativo](/docker/caddy/#caddy-o-nginx-proxy-manager)
+explica por qué se quedó Caddy.
+</Aside>
+
+## docker-compose.yml
+
+```yaml title="/opt/npm/npm-compose.yaml"
+services:
+  npm:
+    image: jc21/nginx-proxy-manager:latest
+    container_name: npm
+    restart: always
+    ports:
+      - "80:80"      # HTTP
+      - "443:443"    # HTTPS
+      - "127.0.0.1:81:81"   # Panel: solo desde el host, por túnel SSH
+    environment:
+      - DB_SQLITE_FILE=/data/database.sqlite
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    networks:
+      - npm_network
+
+networks:
+  npm_network:
+    driver: bridge
+    name: npm_network
+```
+
+<Aside type="caution">
+NPM ocupa los puertos 80 y 443, igual que Caddy. Solo uno de los dos puede estar
+levantado. El 81 va atado al loopback a propósito: ver
+[Puertos](#puertos-los-dos-web-abiertos-el-panel-no).
+</Aside>
+
+## Primer acceso
+
+<Steps>
+
+1. Levantar el stack:
+
+   ```bash
+   cd /opt/npm && docker compose up -d
+   ```
+
+2. Abrir el túnel SSH hacia el panel, que no escucha fuera del servidor
+   —ver [Puertos](#puertos-los-dos-web-abiertos-el-panel-no)—:
+
+   ```bash
+   ssh -L 8181:127.0.0.1:81 usuario@IP_DEL_HOST
+   ```
+
+3. Abrir `http://localhost:8181` y entrar con las credenciales por defecto:
+
+   - Usuario: `admin@example.com`
+   - Contraseña: `changeme`
+
+4. Cambiar correo y contraseña en cuanto entres. La interfaz lo pide en el
+   primer login.
+
+</Steps>
+
+## Crear un proxy host
+
+<Steps>
+
+1. **Hosts → Proxy Hosts → Add Proxy Host**.
+
+2. Pestaña **Details**:
+
+   - *Domain Names*: el subdominio, por ejemplo `panel.midominio.com`
+   - *Scheme*: `http` o `https` según lo que hable el servicio de destino
+   - *Forward Hostname / IP*: el nombre del contenedor si comparte red con NPM,
+     o la IP del host
+   - *Forward Port*: el puerto interno del servicio
+   - Activar **Block Common Exploits** y, si el servicio usa WebSockets,
+     **Websockets Support**
+
+3. Pestaña **SSL**:
+
+   - *SSL Certificate*: `Request a new SSL Certificate`
+   - Activar **Force SSL** y **HTTP/2 Support**
+   - Aceptar los términos de Let's Encrypt
+
+</Steps>
+
+## Certificados con reto DNS de Cloudflare
+
+Cuando el subdominio está *proxied* en Cloudflare (nube naranja), Let's Encrypt
+no puede validarlo por HTTP: el reto no llega al servidor. Hay que usar el reto
+DNS, y para eso NPM necesita un token de la API de Cloudflare.
+
+<Steps>
+
+1. En el panel de Cloudflare, **My Profile → API Tokens → Create Token**,
+   plantilla **Edit zone DNS**. Dar permiso `Zone → DNS → Edit` sobre la zona
+   del dominio.
+
+   ![Creación del token en Cloudflare](/img/pterodactyl/cloudflare-token-1.png)
+
+2. Copiar el token. Solo se muestra una vez.
+
+   ![Token generado](/img/pterodactyl/cloudflare-token-2.png)
+
+3. En NPM, al pedir el certificado, activar **Use a DNS Challenge**, elegir
+   `Cloudflare` como proveedor y pegar el token en el campo de credenciales.
+
+</Steps>
+
+<Aside type="tip">
+El reto DNS es además la única forma de emitir certificados **wildcard**
+(`*.midominio.com`), que ahorra tener que pedir uno por subdominio.
+</Aside>
+
+## Un ejemplo completo
+
+Los proxy hosts del panel y de wings de Pterodactyl, con capturas de cada
+pantalla rellenada, están en
+[Pterodactyl → Detrás del proxy inverso](/docker/pterodactyl/#detrás-del-proxy-inverso).
+Van ahí y no aquí porque lo específico son los valores —`panel:80`, `wings:443`—,
+no la interfaz de NPM, que es la misma para cualquier servicio.
+
+## Puertos: los dos web abiertos, el panel no
+
+El 80 y el 443 son los del proxy y van abiertos, igual que en
+[Caddy](/docker/caddy/#reglas-en-el-cortafuegos-ufw):
+
+```bash
+sudo ufw allow 80/tcp     # HTTP
+sudo ufw allow 443/tcp    # HTTPS
+sudo ufw reload
+```
+
+El **81 del panel es otra cosa**: da control total sobre el proxy y sus
+certificados, así que no debe estar accesible desde fuera del servidor.
+
+<Aside type="danger">
+No abrir el 81 en UFW **no lo cierra**. NPM lo publica con `ports:` y
+[Docker escribe sus reglas de iptables antes de que UFW opine](/linux/configuracion/#qué-reglas-hacen-falta-y-en-qué-orden),
+así que el panel queda accesible desde donde llegue la IP del host, sin que
+`ufw status` lo mencione siquiera.
+</Aside>
+
+Se cierra en el compose, atándolo al loopback:
+
+```yaml title="/opt/npm/npm-compose.yaml"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "127.0.0.1:81:81"   # Panel: solo desde el propio host
+```
+
+Y se administra por túnel SSH, que además cifra la sesión del panel —que va en
+HTTP plano— de extremo a extremo:
+
+```bash
+ssh -L 8181:127.0.0.1:81 usuario@IP_DEL_HOST
+```
+
+Con el túnel abierto, el panel está en `http://localhost:8181` del portátil.
+
+Comprobar en qué dirección escucha de verdad, que es lo único que cuenta:
+
+```bash
+ss -tln | grep ':81 '
+```
+
+Si sale `0.0.0.0:81`, sigue abierto. Si sale `127.0.0.1:81`, está cerrado.
+
+
+## Mantenimiento
+
+```bash
+cd /opt/npm
+
+docker compose logs -f npm
+docker compose pull && docker compose up -d   # actualizar
+
+# Copia de seguridad: basta con estas dos carpetas
+tar czf npm-backup-$(date +%F).tar.gz data letsencrypt
+```
+
+<Aside type="note">
+Toda la configuración de NPM está en `data/database.sqlite` y los certificados en
+`letsencrypt/`. Con esas dos carpetas se reconstruye la instalación entera en
+otra máquina.
+</Aside>

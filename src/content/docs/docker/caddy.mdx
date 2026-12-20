@@ -1,0 +1,243 @@
+---
+title: Caddy
+description: Proxy inverso con certificados automáticos vía DNS de Cloudflare, y los sitios que publica el servidor.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+Caddy hace de puerta de entrada del servidor: termina TLS, renueva los
+certificados solo y reparte el tráfico entre los contenedores. Se usa la imagen
+`caddy-cloudflare`, que trae el módulo de DNS de Cloudflare compilado —necesario
+para emitir certificados por reto DNS, sin exponer el puerto 80.
+
+## docker-compose.yml
+
+```yaml title="/opt/caddy/docker-compose.yml"
+services:
+  caddy:
+    image: ghcr.io/caddybuilds/caddy-cloudflare:latest
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - CLOUDFLARE_API_TOKEN=
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ./data:/data
+      - ./config:/config
+      - /opt/webs:/usr/share/caddy:ro
+    networks:
+      - caddy_nw
+
+networks:
+  caddy_nw:
+    name: caddy_nw
+    driver: bridge
+```
+
+<Aside type="caution" title="El token no va en el compose">
+`CLOUDFLARE_API_TOKEN` debe salir de un archivo `.env` junto al compose, no
+escrito en el YAML. El token permite modificar el DNS del dominio entero.
+
+```bash title="/opt/caddy/.env"
+CLOUDFLARE_API_TOKEN=
+```
+
+Y en el compose, `- CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN}`. Añade `.env`
+al `.gitignore`.
+</Aside>
+
+El volumen `/opt/webs:/usr/share/caddy:ro` es el que sirve los sitios estáticos:
+cualquier carpeta que dejes en `/opt/webs` queda disponible para servirla desde
+el `Caddyfile`.
+
+### `caddy_nw`, la red compartida
+
+El bloque `networks:` de arriba **crea la red al levantar el stack**: no hay que
+hacer `docker network create` a mano. Es la red por la que Caddy llega a los
+servicios que hay detrás, así que **Caddy es quien la posee** y conviene que sea
+el primer stack en arrancar.
+
+Los demás la declaran como ajena, y así se enganchan a la misma:
+
+```yaml title="Compose de cualquier servicio detrás del proxy"
+services:
+  panel:
+    networks:
+      - caddy_nw
+
+networks:
+  caddy_nw:
+    external: true
+    name: caddy_nw
+```
+
+<Aside type="caution">
+`external: true` significa «doy por hecho que existe». Si ese stack arranca
+antes de que Caddy haya corrido nunca, falla con
+`network caddy_nw declared as external, but could not be found`. La solución es
+levantar Caddy primero; crearla a mano con `docker network create caddy_nw`
+también vale, pero entonces la red queda sin dueño y `docker compose down` de
+Caddy no la limpia.
+</Aside>
+
+Estar en la red es lo que permite que el `Caddyfile` diga `reverse_proxy panel:80`:
+dentro de una red de Docker los contenedores se resuelven por su nombre, y la IP
+cambia en cada recreación pero el nombre no.
+
+## Caddyfile
+
+```txt title="/opt/caddy/Caddyfile"
+{
+	email admin@midominio.com
+	acme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+}
+
+wings.midominio.com {
+	reverse_proxy wings:443
+}
+
+panel.midominio.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy panel:80
+}
+
+midominio.duckdns.org {
+	reverse_proxy seerr:5055
+}
+
+midominio.com {
+	root * /usr/share/caddy/midominio.com
+	file_server
+}
+
+itemsadder.midominio.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+
+	reverse_proxy IP_DEL_HOST:PUERTO_ITEMSADDER {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+
+		header_down Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate"
+		header_down Pragma "no-cache"
+		header_down Expires "0"
+	}
+}
+```
+
+Los bloques `wings` y `panel` son de
+[Pterodactyl](/docker/pterodactyl/#detrás-del-proxy-inverso), y tienen dos
+detalles que no se adivinan: **wings va a `:443`**, no a `:80`, porque habla
+HTTPS dentro de la red; y su subdominio **no** debe ir *proxied* en Cloudflare,
+o los datos SFTP que muestra el panel apuntan a la IP equivocada.
+
+### Por qué ItemsAdder desactiva la caché
+
+Los `header_down` de ese bloque fuerzan a que nada se cachee. ItemsAdder
+regenera el resource pack cada vez que cambia el contenido, y si Cloudflare o el
+propio Caddy sirven una copia antigua, los clientes de Minecraft descargan un
+pack obsoleto y ven texturas rotas. La caché hay que desactivarla **también en
+el panel de Cloudflare**; el detalle está en
+[Pterodactyl](/docker/pterodactyl/#itemsadder-en-cloudflare).
+
+## Operativa
+
+```bash
+cd /opt/caddy
+
+# Validar el Caddyfile antes de aplicarlo
+docker exec -w /etc/caddy caddy caddy validate
+
+# Recargar sin cortar conexiones
+docker exec -w /etc/caddy caddy caddy reload
+
+# Formatear el Caddyfile
+docker exec -w /etc/caddy caddy caddy fmt --overwrite
+
+docker compose logs -f caddy
+```
+
+<Aside type="tip">
+`caddy reload` recarga en caliente: no hay corte de servicio ni se pierden
+conexiones activas. Reinicia el contenedor solo si cambias el compose.
+</Aside>
+
+## Reglas en el cortafuegos (UFW)
+
+Caddy es el único que atiende desde internet, así que es el único que necesita
+los puertos web abiertos a todo el mundo. Los servicios de detrás no se
+publican: hablan con Caddy por la red de Docker.
+
+```bash
+sudo ufw allow 80/tcp     # HTTP: redirección a HTTPS y reto HTTP-01
+sudo ufw allow 443/tcp    # HTTPS
+sudo ufw reload
+```
+
+El 80 sigue haciendo falta aunque todo vaya por HTTPS: es donde Caddy atiende
+para redirigir, y el que usaría el reto `HTTP-01` de Let's Encrypt. Con el reto
+DNS de Cloudflare que se configura arriba, la validación no lo necesita, pero
+cerrarlo deja a quien escriba `http://` sin respuesta en vez de con una
+redirección.
+
+<Aside type="caution">
+El proxy inverso es Caddy **o** [Nginx Proxy Manager](/docker/nginx-proxy-manager/),
+nunca los dos: se pelean por el 80 y el 443, y el segundo en arrancar falla con
+`address already in use`. Las reglas de UFW son las mismas para cualquiera de
+los dos.
+</Aside>
+
+
+## Añadir un sitio nuevo
+
+Un sitio estático:
+
+```txt
+misitio.midominio.com {
+	root * /usr/share/caddy/misitio
+	file_server
+	encode gzip zstd
+}
+```
+
+Un proxy hacia otro contenedor de la misma red:
+
+```txt
+servicio.midominio.com {
+	reverse_proxy nombre-del-contenedor:puerto
+}
+```
+
+En ambos casos: crear el registro DNS de tipo `A` apuntando a la IP pública,
+guardar el `Caddyfile` y `caddy reload`. El certificado se emite solo.
+
+## Caddy o Nginx Proxy Manager
+
+**Caddy es el que está en uso y el recomendado.** NPM sigue instalado por
+herencia, parado: se documenta porque estuvo delante de Pterodactyl y las
+capturas siguen siendo válidas, no porque haya que levantarlo.
+
+| | Caddy | [Nginx Proxy Manager](/docker/nginx-proxy-manager/) |
+| --- | --- | --- |
+| Configuración | Archivo de texto, versionable | Panel web |
+| Certificados | Automáticos, sin configurar nada | Automáticos, pero hay que pedirlos en la interfaz |
+| Reto DNS | Nativo con el módulo de Cloudflare | Soportado, se configura por sitio |
+| Añadir un sitio | Un bloque y `caddy reload`, sin cortar conexiones | Varias pantallas del formulario |
+| Revisar qué hay | `cat Caddyfile` | Ir sitio por sitio en la interfaz |
+| Puerto 80/443 | Solo uno de los dos puede tenerlos |  |
+
+La razón de fondo: el `Caddyfile` se lee entero de un vistazo y se puede
+versionar, mientras que la configuración de NPM vive en una base SQLite que no
+se puede diferenciar. NPM gana si prefieres no tocar ficheros.
+
+<Aside type="caution">
+Caddy y NPM publican los mismos puertos 80 y 443. **No pueden estar los dos
+levantados a la vez**: el segundo falla con «port is already allocated».
+</Aside>

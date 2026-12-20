@@ -1,0 +1,134 @@
+---
+title: Uso diario
+description: Los comandos de Docker y Compose que se usan de verdad, la convención de carpetas del servidor y cómo recuperar espacio.
+---
+
+import { Aside, FileTree } from '@astrojs/starlight/components'
+
+## Convención del servidor
+
+Cada servicio vive en su propia carpeta bajo `/opt`, con el `docker-compose.yml`
+en la raíz y los datos persistentes en subcarpetas junto a él. Así una copia de
+seguridad de `/opt/<servicio>` se lleva todo lo necesario para reconstruirlo.
+
+<FileTree>
+
+- opt/
+  - caddy/
+    - docker-compose.yml
+    - Caddyfile
+    - data/
+    - config/
+  - samba/
+    - samba-compose.yaml
+  - pterodactyl/
+    - docker-compose.yml
+    - wings/
+      - config/
+    - panel/
+  - plex-server/
+
+</FileTree>
+
+## Compose
+
+```bash
+cd /opt/<servicio>
+
+docker compose up -d          # levantar en segundo plano
+docker compose down           # parar y eliminar los contenedores
+docker compose restart        # reiniciar
+docker compose pull           # traer imágenes nuevas
+docker compose up -d          # ...y recrear con ellas
+docker compose logs -f        # seguir los logs de todo el stack
+docker compose logs -f caddy  # solo de un servicio
+docker compose ps             # estado
+```
+
+<Aside type="tip">
+`docker compose down` **no** borra los volúmenes con nombre ni las carpetas
+montadas desde el host. Lo que sí borra todo es `down -v`: úsalo solo cuando
+quieras empezar de cero.
+</Aside>
+
+## Contenedores sueltos
+
+```bash
+docker ps                       # en ejecución
+docker ps -a                    # todos, incluidos los parados
+docker start <nombre>
+docker stop <nombre>
+docker restart <nombre>
+docker logs -f --tail 200 <nombre>
+docker exec -it <nombre> bash   # abrir un shell dentro
+docker inspect <nombre>
+docker stats --no-stream        # CPU y memoria por contenedor
+```
+
+Ejecutar un comando puntual dentro de un contenedor, sin abrir shell:
+
+```bash
+docker exec -it panel php artisan p:user:make
+docker exec -w /etc/caddy caddy caddy reload
+```
+
+## Redes
+
+Los servicios que se hablan entre sí comparten una red con nombre, declarada en
+el compose:
+
+```bash
+docker network ls                      # las que hay
+docker network inspect caddy_nw        # subred, gateway y quién está dentro
+```
+
+**Casi nunca hace falta crear una a mano.** Si el compose la declara en su bloque
+`networks:`, la crea él al levantar el stack. La excepción es una marcada
+`external: true`: esa el compose la **da por hecha**, y si no existe falla con
+`declared as external, but could not be found`. El arreglo es levantar antes el
+stack que sí la declara, no crearla a mano.
+
+Aquí la red compartida es
+[`caddy_nw`](/docker/caddy/#caddy_nw-la-red-compartida), que crea el stack de
+Caddy y a la que se enganchan los servicios que van detrás del proxy.
+
+<Aside type="note">
+Dentro de una red de Docker, los contenedores se resuelven por su nombre de
+servicio. Por eso el `Caddyfile` dice `reverse_proxy panel:80` y no una IP: la
+IP cambia en cada recreación, el nombre no.
+</Aside>
+
+## Liberar espacio
+
+Docker acumula imágenes viejas, contenedores parados y caché de build. Para ver
+cuánto:
+
+```bash
+docker system df
+```
+
+Limpiar, de menos a más agresivo:
+
+```bash
+docker container prune        # contenedores parados
+docker image prune            # imágenes sin etiqueta (dangling)
+docker image prune -a         # TODAS las imágenes sin contenedor asociado
+docker builder prune          # caché de construcción
+docker system prune -a        # todo lo anterior de una vez
+```
+
+<Aside type="caution">
+`docker system prune -a --volumes` incluye los volúmenes con nombre, que es donde
+viven las bases de datos. Nunca lo lances con `--volumes` sin haber comprobado
+antes qué volúmenes hay (`docker volume ls`).
+</Aside>
+
+## Diagnóstico
+
+| Síntoma | Por dónde empezar |
+| --- | --- |
+| El contenedor reinicia en bucle | `docker logs --tail 100 <nombre>` |
+| «Port is already allocated» | `sudo ss -tulpn \| grep <puerto>` |
+| «Pool overlaps with other one» | Solapamiento de subredes; ver [Pterodactyl](/docker/pterodactyl/#wings-no-arranca-por-solapamiento-de-red) |
+| Sin espacio en disco | `docker system df` y luego `prune` |
+| Cambios en el compose sin efecto | `docker compose up -d --force-recreate` |

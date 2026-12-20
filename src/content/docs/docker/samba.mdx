@@ -1,0 +1,197 @@
+---
+title: Samba
+description: Compartir los discos y /opt por SMB desde un contenedor, y cómo montarlo en Windows y en Linux.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components'
+
+Samba expone las carpetas del servidor como unidades de red SMB, que es como se
+accede a `/opt` y a los discos de Plex desde el equipo de escritorio.
+
+## docker-compose.yml
+
+```yaml title="/opt/samba/samba-compose.yaml"
+services:
+  samba:
+    image: dperson/samba
+    container_name: samba
+    restart: always
+    command: >
+      -u "usuario;contraseña"
+      -s "plex;/media;yes;no"
+      -s "opt;/opt;yes;no"
+      -s "nombre_directorio_usuario;/nombre_directorio_usuario;yes;no"
+    stdin_open: true
+    tty: true
+    environment:
+      - TZ=Europe/Madrid
+      - RECYCLE=False
+    ports:
+      # Con la IP delante, solo escucha en la LAN. Ver "Cerrar el puerto".
+      - IP_DEL_HOST:139:139
+      - IP_DEL_HOST:445:445
+    volumes:
+      - /mnt/disco1:/media/disco1
+      - /mnt/disco2:/media/disco2
+      - /opt/plex-server/tautulli:/opt/plex-server/tautulli
+      - /opt:/opt
+      - /home/nombre_directorio_usuario:/nombre_directorio_usuario
+
+networks:
+  samba_network:
+    name: samba_network
+    driver: bridge
+```
+
+<Aside type="caution" title="La contraseña va en el compose">
+`-u "usuario;contraseña"` es `usuario;contraseña` en claro. Cámbiala por una real y
+pásala por variable de entorno desde un `.env`, no escrita en el YAML:
+
+```yaml
+command: -u "usuario;${SAMBA_PASSWORD}" -s "opt;/opt;yes;no"
+```
+
+La imagen `dperson/samba` no publica tags de versión, solo `latest`, así que las
+actualizaciones no son reproducibles: fija el digest si te importa
+(`dperson/samba@sha256:...`).
+</Aside>
+
+## Entender los argumentos
+
+| Argumento | Formato | Significado |
+| --- | --- | --- |
+| `-u` | `usuario;contraseña` | Crea un usuario de Samba |
+| `-s` | `nombre;ruta;navegable;solo-lectura` | Define un recurso compartido |
+| `-p` | — | Activa permisos POSIX en los recursos |
+
+En los `-s` de arriba, el tercer campo (`yes`) hace el recurso visible al navegar
+la red, y el cuarto (`no`) significa que **no** es de solo lectura.
+
+Recursos publicados:
+
+| Recurso | Ruta en el servidor | Contenido |
+| --- | --- | --- |
+| `plex` | `/mnt/disco1`, `/mnt/disco2` | Biblioteca de cine y series |
+| `opt` | `/opt` | Configuración de todos los servicios |
+| `usuario` | `/home/usuario` | Carpeta personal |
+
+## Cerrar el puerto: en el compose, no en UFW
+
+SMB **nunca** debe estar expuesto a internet. Un 445 abierto lo encuentran los
+escáneres en horas, y aquí detrás hay montado `/opt` entero y la carpeta
+personal.
+
+Lo que **no** funciona es abrirlo con UFW restringiendo el origen: el contenedor
+publica los puertos con `ports:`, y
+[Docker se salta UFW](/linux/configuracion/#qué-reglas-hacen-falta-y-en-qué-orden)
+escribiendo sus propias reglas de iptables. Una regla de UFW para el 445 aquí no
+cierra nada, y la ausencia de regla tampoco lo protege.
+
+Lo que sí funciona es **no publicarlo en todas las interfaces**. Sin IP delante,
+Docker escucha en `0.0.0.0`; con la IP de la LAN, solo ahí:
+
+```yaml title="/opt/samba/samba-compose.yaml"
+    ports:
+      - IP_DEL_HOST:139:139
+      - IP_DEL_HOST:445:445
+```
+
+```bash
+cd /opt/samba
+docker compose -f samba-compose.yaml up -d     # recrea el contenedor
+```
+
+Se comprueba mirando en qué dirección escucha, no con `ufw status`:
+
+```bash
+ss -tln | grep -E ':139|:445'
+```
+
+```txt
+LISTEN 0  4096  IP_DEL_HOST:139  0.0.0.0:*
+LISTEN 0  4096  IP_DEL_HOST:445  0.0.0.0:*
+```
+
+Si en la primera columna sale `0.0.0.0:445`, sigue abierto a todo lo que llegue
+al host, diga lo que diga el cortafuegos.
+
+<Aside type="caution">
+Recrear el contenedor corta el SMB unos segundos. Si estás editando ficheros a
+través de la propia share —o tienes una unidad de red montada en Windows—,
+lánzalo por SSH, no desde la share, y cuenta con reconectar.
+</Aside>
+
+<Aside type="note">
+Atar el puerto a `IP_DEL_HOST` deja fuera también a `127.0.0.1`: desde el propio
+servidor ya no se llega por `localhost`. No importa, porque en el host están los
+ficheros de verdad. Si algún día hace falta, se añade un segundo mapeo
+`127.0.0.1:445:445`.
+</Aside>
+
+Y en el router, que el 139 y el 445 **no** estén en ninguna redirección.
+
+## Montar el recurso
+
+<Tabs>
+  <TabItem label="Windows">
+
+En el explorador, en la barra de direcciones:
+
+```
+\\IP_DEL_HOST\opt
+```
+
+Para que quede como unidad fija, **Este equipo → Conectar a unidad de red**, o
+desde PowerShell:
+
+```powershell
+net use W: \\IP_DEL_HOST\opt /persistent:yes
+```
+
+  </TabItem>
+  <TabItem label="Linux">
+
+Montaje puntual:
+
+```bash
+sudo apt install cifs-utils
+sudo mkdir -p /mnt/servidor-opt
+sudo mount -t cifs //IP_DEL_HOST/opt /mnt/servidor-opt \
+  -o username=myuser,uid=$(id -u),gid=$(id -g)
+```
+
+Permanente, con las credenciales fuera de `fstab`:
+
+```bash title="/etc/samba/credenciales"
+username=usuario
+password=xxxxxxxx
+```
+
+```bash
+sudo chmod 600 /etc/samba/credenciales
+```
+
+```txt title="/etc/fstab"
+//IP_DEL_HOST/opt  /mnt/servidor-opt  cifs  credentials=/etc/samba/credenciales,uid=1000,gid=1000,_netdev  0  0
+```
+
+  </TabItem>
+  <TabItem label="macOS">
+
+En Finder, **Ir → Conectarse al servidor** (`⌘K`):
+
+```
+smb://IP_DEL_HOST/opt
+```
+
+  </TabItem>
+</Tabs>
+
+## Si no aparece
+
+| Síntoma | Comprobación |
+| --- | --- |
+| No resuelve el nombre | Usa la IP `IP_DEL_HOST` en lugar del hostname |
+| «Acceso denegado» | Usuario y contraseña del `-u` del compose |
+| No se ve al navegar la red | El tercer campo del `-s` debe ser `yes` |
+| Windows rechaza la conexión | Windows 11 exige SMB2+; la imagen ya lo cumple, revisa que no haya una credencial cacheada antigua (`net use * /delete`) |

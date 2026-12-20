@@ -1,0 +1,265 @@
+---
+title: Pterodactyl
+description: Panel de servidores de juego en Docker — nodo, wings, subdominios con SSL, allocations, cortafuegos, ItemsAdder y reCAPTCHA.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+![Pterodactyl](/img/pterodactyl/pterodactyl.png#fondo-oscuro)
+
+Pterodactyl es el panel que gestiona los servidores de Minecraft. Se compone de
+dos piezas: el **panel** (la interfaz web) y **wings** (el demonio que ejecuta
+los servidores). Aquí conviven en la misma máquina.
+
+## Instalación
+
+<Steps>
+
+1. Crear los directorios que esperan los contenedores:
+
+   ```bash
+   sudo mkdir -p /opt/pterodactyl/wings/config
+   sudo mkdir -p /opt/pterodactyl/panel/appvar
+   sudo mkdir -p /opt/pterodactyl/panel/nginx
+   sudo mkdir -p /opt/pterodactyl/panel/logs
+   ```
+
+2. Colocar el `docker-compose.yml` en `/opt/pterodactyl`.
+
+   Declara **dos** redes, y se comportan distinto:
+
+   | Red | Quién la crea |
+   | --- | --- |
+   | `pterodactyl_nw` | El propio compose, con la subred fija `192.55.0.0/16`. No se crea a mano: hacerlo con `docker network create` daría una red sin esa subred, y las [reglas del cortafuegos](#reglas-en-el-cortafuegos-ufw) dependen de ella |
+   | `caddy_nw` | Va como `external: true`, así que **tiene que existir antes**: la crea el stack de [Caddy](/docker/caddy/#caddy_nw-la-red-compartida), que debe arrancar primero |
+
+   Si Caddy nunca ha corrido en esta máquina, el stack falla con
+   `network caddy_nw declared as external, but could not be found`.
+
+3. Levantar el stack en primer plano para ver el arranque:
+
+   ```bash
+   cd /opt/pterodactyl
+   docker compose up
+   ```
+
+   Wings mostrará este log y se quedará esperando configuración. Es lo normal:
+   `Ctrl+C` para parar.
+
+   ![Log de arranque de wings](/img/pterodactyl/wings-log-config.png)
+
+4. Levantar todo **menos wings**, que todavía no tiene su `config.yml`:
+
+   ```bash
+   docker container start <nombre-de-cada-contenedor>
+   ```
+
+5. Crear el primer usuario del panel:
+
+   ```bash
+   docker exec -it <contenedor-del-panel> php artisan p:user:make
+   ```
+
+</Steps>
+
+## Nodo y configuración de wings
+
+<Steps>
+
+1. Entrar al panel en `http://IP_DEL_HOST:PUERTO_PANEL` con el usuario recién creado.
+
+2. Crear una **Location** con nombre `es.sev.1`.
+
+3. Crear un **Node** con estos valores:
+
+   ![Creación del nodo](/img/pterodactyl/node.png)
+
+   | Ajuste | Valor |
+   | --- | --- |
+   | FQDN | El dominio que apunta a wings |
+   | Behind Proxy | `Behind Proxy` |
+   | Daemon Port | `443` |
+
+4. Dentro del nodo, pestaña **Configuration**, copiar el YAML que muestra:
+
+   ![Configuración de wings](/img/pterodactyl/wings-config.png)
+
+5. Guardarlo como `/opt/pterodactyl/wings/config/config.yml` y arrancar wings:
+
+   ```bash
+   docker container start <contenedor-de-wings>
+   ```
+
+</Steps>
+
+### Wings no arranca por solapamiento de red
+
+Si el log muestra:
+
+```txt
+FATAL: failed to configure docker environment
+error=Error response from daemon: Pool overlaps with other one on this address space
+```
+
+es que la subred que quiere crear wings choca con otra red de Docker existente.
+Se fija una subred libre en su `config.yml`:
+
+```yaml title="/opt/pterodactyl/wings/config/config.yml"
+docker:
+  network:
+    interfaces:
+      v4:
+        subnet: 192.55.0.0/16
+        gateway: 192.55.0.1
+```
+
+<Aside type="tip">
+Para ver qué rangos están ocupados antes de elegir uno:
+`docker network inspect $(docker network ls -q) | grep -i subnet`.
+</Aside>
+
+## Subdominio y SSL
+
+Registros DNS en Cloudflare:
+
+| Tipo | Nombre | IPv4 | Proxy | TTL |
+| --- | --- | --- | --- | --- |
+| A | `panel` | XXX.XX.XX.XX | Proxied | Auto |
+| A | `wings` | XXX.XX.XX.XX | DNS only | Auto |
+| A | `mc` | XXX.XX.XX.XX | DNS only | 30 min |
+
+| Tipo | Nombre | Prioridad | Peso | TTL | Puerto | Destino |
+| --- | --- | --- | --- | --- | --- | --- |
+| SRV | `_minecraft._tcp` | 1 | 1 | Auto | 25565 | `mc.midominio.com` |
+
+<Aside type="caution">
+`wings` **no** debe ir proxied. Si pasa por Cloudflare, los datos SFTP que el
+panel muestra apuntan a la IP de Cloudflare en lugar de a la del servidor, y las
+conexiones fallan.
+</Aside>
+
+### Detrás del proxy inverso
+
+Los dos subdominios van por el proxy inverso, que puede ser
+[Caddy](/docker/caddy/) o [Nginx Proxy Manager](/docker/nginx-proxy-manager/)
+—**nunca los dos**, porque se pelean por el 80 y el 443—. Sea cual sea, lo que
+Pterodactyl necesita es lo mismo:
+
+| Subdominio | Hacia dónde | Por qué |
+| --- | --- | --- |
+| `panel.midominio.com` | `panel:80` | La interfaz web, HTTP dentro de la red |
+| `wings.midominio.com` | `wings:443` | Wings habla **HTTPS** por dentro, no HTTP |
+
+Como los registros van por Cloudflare, el certificado se pide con **reto DNS**:
+la validación por HTTP no llega al servidor si el subdominio está *proxied*.
+
+#### Con Caddy (recomendado)
+
+Dos bloques en el `Caddyfile` y no hay más. El `acme_dns` global del principio
+del fichero ya resuelve los certificados de todo, así que ni siquiera hay que
+pedirlos:
+
+```txt title="/opt/caddy/Caddyfile"
+wings.midominio.com {
+	reverse_proxy wings:443
+}
+
+panel.midominio.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy panel:80
+}
+```
+
+El fichero completo, con el bloque global y el resto de sitios, está en
+[Caddy → Caddyfile](/docker/caddy/#caddyfile). Es lo recomendado aquí: la
+configuración es un archivo de texto que se versiona y se revisa de un vistazo,
+frente a rellenar formularios que luego no se pueden diferenciar. El
+[cuadro comparativo](/docker/caddy/#caddy-o-nginx-proxy-manager) tiene el detalle.
+
+<Aside type="caution">
+El contenedor de Pterodactyl tiene que estar en la red `caddy_nw` para que
+`reverse_proxy panel:80` resuelva ese nombre. Es la red que declara como
+`external: true`, la del paso 2.
+</Aside>
+
+#### Con Nginx Proxy Manager
+
+Dos proxy hosts por la interfaz. Hace falta el token de la API de Cloudflare
+para el reto DNS; el procedimiento, con capturas, está en
+[NPM → Certificados con reto DNS](/docker/nginx-proxy-manager/#certificados-con-reto-dns-de-cloudflare).
+
+Proxy host para `panel.midominio.com`:
+
+![NPM, panel — detalles](/img/pterodactyl/npm-panel1.png)
+![NPM, panel — SSL](/img/pterodactyl/npm-panel2.png)
+
+Proxy host para `wings.midominio.com`:
+
+![NPM, wings — detalles](/img/pterodactyl/npm-wings1.png)
+![NPM, wings — SSL](/img/pterodactyl/npm-wings2.png)
+
+Con todo en su sitio, el nodo debe verse así en el panel:
+
+![Nodo creado y conectado](/img/pterodactyl/node-created.png)
+
+## Allocations
+
+El proxy usa la IP del servidor, `IP_DEL_HOST`, y los servidores de juego que
+están detrás usan `127.0.0.1`. Además se crea una allocation hacia `IP_DEL_HOST`
+en el puerto `8163` para ItemsAdder.
+
+![Allocations](/img/pterodactyl/allocations.png)
+
+## Reglas en el cortafuegos (UFW)
+
+Todo el mundo entra por el proxy; los servidores de detrás solo son accesibles
+desde él:
+
+```bash
+# Puerto público de Minecraft
+sudo ufw allow 25565/tcp
+
+# Los servidores internos, solo desde la red de Pterodactyl, los puertos son de ejemplo:
+for port in 25566 25567 25568 25569 25570; do
+  sudo ufw allow in on pterodactyl_nw to 192.55.0.1 port $port proto tcp
+done
+
+# ItemsAdder
+sudo ufw allow 8163/tcp
+```
+
+## ItemsAdder en Cloudflare
+
+Se desactiva la caché **tanto en Cloudflare como en Caddy** para el subdominio de
+ItemsAdder. El plugin regenera el resource pack cada vez que cambia el contenido,
+y una copia cacheada hace que los clientes descarguen un pack obsoleto.
+
+![Regla de caché en Cloudflare, 1](/img/pterodactyl/itemsadder1.png)
+![Regla de caché en Cloudflare, 2](/img/pterodactyl/itemsadder2.png)
+
+Los `header_down` correspondientes en el `Caddyfile` están en
+[Caddy](/docker/caddy/#por-qué-itemsadder-desactiva-la-caché).
+
+## reCAPTCHA
+
+El panel trae unas claves públicas por defecto que conviene sustituir.
+
+<Steps>
+
+1. Generar site key y secret key en
+   [Google reCAPTCHA](https://www.google.com/recaptcha/admin/create):
+
+   ![Alta en reCAPTCHA](/img/pterodactyl/recaptcha.png)
+
+2. Ponerlas en el panel, en **Settings → Advanced → reCAPTCHA**.
+
+</Steps>
+
+<Aside type="note">
+Las claves que trae Pterodactyl de fábrica —y que por tanto conoce todo el
+mundo— son `6LcJcjwUAAAAAO_Xqjrtj9wWufUpYRnK6BW8lnfn` (site) y
+`6LcJcjwUAAAAALOcDJqAEYKTDhwELCkzUkNDQ0J5` (secret). No protegen nada: por eso
+se reemplazan.
+</Aside>

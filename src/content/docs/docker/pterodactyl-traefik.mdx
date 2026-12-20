@@ -1,0 +1,154 @@
+---
+title: Pterodactyl con Traefik
+description: Guía de terceros para montar Pterodactyl en Docker con Traefik como proxy inverso, con panel y wings en servidores separados.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+<Aside type="note" title="Material de terceros">
+Guía original de **EdyTheCow**, del repositorio
+[EdyTheCow/pterodactyl-docker](https://github.com/EdyTheCow/pterodactyl-docker).
+Se conserva aquí traducida y reordenada. El montaje que está realmente en
+producción en el homelab usa Nginx Proxy Manager, y está en
+[Docker → Pterodactyl](/docker/pterodactyl/).
+</Aside>
+
+Hay poca información sobre montar Pterodactyl Panel dentro de Docker usando
+Traefik como proxy inverso. Esta guía cubre la forma más rápida de hacerlo.
+Todas las imágenes salen de fuentes oficiales, y los ficheros compose son los
+que publica el propio Pterodactyl con Traefik añadido.
+
+## Requisitos
+
+La guía asume **dos servidores**: uno para el panel y otro para wings. El panel
+se apaña con un VPS barato; wings necesita más según los servidores de juego que
+vayas a alojar.
+
+- Un dominio
+- Dos o más servidores
+- [Docker](https://docs.docker.com/engine/install/ubuntu/)
+- [Docker Compose](https://docs.docker.com/compose/install/)
+
+## DNS
+
+Crear un registro `A` apuntando a la IP del servidor del panel. Con Cloudflare,
+este registro **puede ir proxied**.
+
+Crear un segundo registro `A` apuntando a la IP del servidor de wings. Este
+**no** debe ir proxied: no aporta nada, y si lo está, los datos SFTP que muestra
+el panel apuntarán a la IP de Cloudflare en lugar de a la de wings.
+
+## Instalación
+
+<Steps>
+
+1. Crear la red de Docker que compartirán los contenedores:
+
+   ```bash
+   docker network create pterodactyl
+   ```
+
+2. Clonar el repositorio:
+
+   ```bash
+   git clone https://github.com/EdyTheCow/pterodactyl-docker.git
+   ```
+
+3. Dar permisos correctos a `acme.json`, donde Traefik guarda los certificados.
+   En `_base/data/traefik/`:
+
+   ```bash
+   sudo chmod 600 acme.json
+   ```
+
+   :::caution
+   Traefik se niega a arrancar si `acme.json` tiene permisos más laxos que 600.
+   Es la causa más común de que el primer `up` falle.
+   :::
+
+4. Levantar Traefik. En `_base/compose`:
+
+   ```bash
+   docker compose up -d
+   ```
+
+</Steps>
+
+## Configurar el panel
+
+<Steps>
+
+1. En `panel/compose/.env`, poner `PANEL_DOMAIN` con el dominio que apuntaste al
+   servidor del panel.
+
+2. En `panel/compose/docker-compose.yml`, ajustar estas variables:
+
+   | Variable | Ejemplo | Descripción |
+   | --- | --- | --- |
+   | `MYSQL_ROOT_PASSWORD` | — | Genera una contraseña fuerte |
+   | `MYSQL_PASSWORD` | — | Otra distinta; no reutilices la de root |
+   | `APP_URL` | `https://panel.example.com` | Igual que `PANEL_DOMAIN`, con `https://` |
+
+   El resto se puede dejar como esté: estas tres son las necesarias para que el
+   panel funcione.
+
+3. Levantar el stack. En `panel/compose`:
+
+   ```bash
+   docker compose up -d
+   ```
+
+   Abrir el dominio de `PANEL_DOMAIN` y comprobar que responde.
+
+4. Crear el primer usuario:
+
+   ```bash
+   docker compose run --rm panel php artisan p:user:make
+   ```
+
+   Entrar al panel con ese usuario.
+
+5. Crear una **Location** en el panel de administración y luego, en **Nodes**, un
+   nodo:
+
+   | Ajuste | Valor | Descripción |
+   | --- | --- | --- |
+   | FQDN | Dominio de wings | El que apuntaste al servidor de wings |
+   | Behind Proxy | `Behind Proxy` | Necesario para que Traefik funcione |
+   | Daemon Port | `443` | Cambia el puerto por defecto |
+
+   El resto puede quedarse como esté. `Daemon Server File Directory` solo hay que
+   tocarlo si quieres guardar los datos de los servidores en otra ruta; en ese
+   caso, lee las instrucciones de `wings/compose/.env`.
+
+</Steps>
+
+## Configurar wings
+
+<Aside type="caution">
+Esta parte asume que wings va en un servidor **distinto** al del panel.
+</Aside>
+
+<Steps>
+
+1. Repetir en este servidor los pasos de instalación de Traefik (clonar, permisos
+   de `acme.json`, `docker compose up -d` en `_base/compose`).
+
+2. En `wings/compose/.env`, poner `WINGS_DOMAIN` con el dominio que apuntaste a
+   este servidor.
+
+3. En el panel, ir al nodo que creaste, pestaña **Configuration**, y copiar su
+   contenido a `wings/data/wings/etc/config.yml`.
+
+4. Levantar el stack:
+
+   ```bash
+   docker compose up -d
+   ```
+
+</Steps>
+
+## Créditos
+
+- Guía y ficheros compose: [EdyTheCow](https://github.com/EdyTheCow/pterodactyl-docker)
+- Logo original: [Wob](https://dribbble.com/wob)

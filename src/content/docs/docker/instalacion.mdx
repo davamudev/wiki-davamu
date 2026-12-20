@@ -1,0 +1,144 @@
+---
+title: Instalar Docker
+description: Instalación desde el repositorio oficial en Ubuntu, uso sin sudo y bloqueo de paquetes para que un apt upgrade no tumbe los contenedores.
+---
+
+import { Steps, Aside, Tabs, TabItem } from '@astrojs/starlight/components'
+
+Se instala **desde el repositorio oficial de Docker**, no desde el de Ubuntu: el
+paquete `docker.io` de los repos de la distribución va varias versiones por
+detrás y no incluye el plugin de Compose.
+
+## Instalación
+
+<Steps>
+
+1. Quitar cualquier resto de instalaciones antiguas:
+
+   ```bash
+   for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+     sudo apt remove -y $pkg
+   done
+   ```
+
+2. Añadir la clave GPG oficial de Docker:
+
+   ```bash
+   sudo apt update
+   sudo apt install -y ca-certificates curl
+   sudo install -m 0755 -d /etc/apt/keyrings
+   sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+     -o /etc/apt/keyrings/docker.asc
+   sudo chmod a+r /etc/apt/keyrings/docker.asc
+   ```
+
+3. Añadir el repositorio a las fuentes de apt:
+
+   ```bash
+   echo \
+     "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+     https://download.docker.com/linux/ubuntu \
+     $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" \
+     | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+   sudo apt update
+   ```
+
+4. Instalar el motor, la CLI y los plugins:
+
+   ```bash
+   sudo apt install -y docker-ce docker-ce-cli containerd.io \
+     docker-buildx-plugin docker-compose-plugin
+   ```
+
+5. Comprobar que funciona:
+
+   ```bash
+   sudo docker run --rm hello-world
+   ```
+
+</Steps>
+
+## Usar Docker sin sudo
+
+Añadir el usuario al grupo `docker`:
+
+```bash
+sudo groupadd docker          # normalmente ya existe
+sudo usermod -aG docker $USER
+newgrp docker                 # aplica el grupo en esta sesión
+docker run --rm hello-world   # ya sin sudo
+```
+
+<Aside type="caution">
+Pertenecer al grupo `docker` equivale a tener root: cualquier miembro puede
+montar `/` dentro de un contenedor. En un servidor doméstico es un compromiso
+razonable, pero conviene saberlo.
+</Aside>
+
+Arrancar Docker con el sistema:
+
+```bash
+sudo systemctl enable docker.service
+sudo systemctl enable containerd.service
+```
+
+## Evitar que `apt upgrade` reinicie los contenedores
+
+Una actualización del paquete de Docker reinicia el demonio, y con él todos los
+contenedores. Para que las actualizaciones sean deliberadas:
+
+```bash
+sudo apt-mark hold docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+```
+
+Ver qué paquetes están retenidos:
+
+```bash
+apt-mark showhold
+```
+
+Y cuando quieras actualizar a propósito:
+
+```bash
+sudo apt-mark unhold docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+sudo apt update && sudo apt upgrade
+# ...y volver a marcar el hold
+```
+
+## `docker compose` frente a `docker-compose`
+
+<Tabs>
+  <TabItem label="Plugin (recomendado)">
+
+El plugin moderno, que es lo que instala `docker-compose-plugin`. Se invoca como
+subcomando, **sin guion**:
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
+  </TabItem>
+  <TabItem label="Binario v1">
+
+El binario antiguo e independiente, `docker-compose` con guion. Está descontinuado,
+pero sigue apareciendo en scripts y en el crontab del servidor:
+
+```bash
+/usr/bin/docker-compose -f /opt/servicio/docker-compose.yml start
+```
+
+Si migras un cron a la sintaxis nueva, recuerda que la ruta absoluta pasa a ser
+`/usr/bin/docker compose`, que cron no sabe interpretar: usa
+`/usr/bin/docker` como ejecutable y `compose` como primer argumento.
+
+  </TabItem>
+</Tabs>
+
+## Enlaces oficiales
+
+- [Instalar Docker Engine en Ubuntu](https://docs.docker.com/engine/install/ubuntu/#install-using-the-repository)
+- [Pasos posteriores a la instalación](https://docs.docker.com/engine/install/linux-postinstall/)
+- [Instalar Compose como binario independiente](https://docs.docker.com/compose/install/standalone/)
