@@ -1,0 +1,177 @@
+---
+title: Cloudflare Tunnel
+description: Publicar servicios web sin abrir puertos ni depender de la IP pública, con cloudflared en Docker.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components'
+
+Un túnel de Cloudflare publica servicios web **sin abrir puertos** y sin que
+importe la IP pública del servidor. El contenedor `cloudflared` abre una conexión
+*saliente* hacia Cloudflare y este enruta por ella el tráfico de tus dominios.
+Si la IP de casa cambia, el túnel se reconecta solo: no hay registro `A` que
+actualizar.
+
+```txt
+Visitante → Cloudflare ← cloudflared (servidor) → contenedor
+```
+
+Requisitos: el dominio gestionado en Cloudflare, y Docker con Compose en el
+servidor.
+
+## Crear el túnel
+
+<Steps>
+
+1. En Cloudflare: **Zero Trust → Networks → Tunnels → Create a tunnel**, tipo
+   *Cloudflared*.
+
+2. Ponle nombre y elige **Docker** como entorno.
+
+3. Copia el **token** del comando que te muestra: es la cadena larga que sigue a
+   `--token`. El *Tunnel ID* no sirve, es solo un identificador.
+
+</Steps>
+
+<Aside type="caution" title="El token da acceso a tu cuenta">
+Quien lo tenga puede conectar un conector a tu túnel. Guárdalo solo en un `.env`
+con permisos `600`.
+</Aside>
+
+## Levantar cloudflared
+
+Va en su propio directorio y su propio compose, **separado del proxy y de las
+aplicaciones**: así un `docker compose down` de cualquiera de ellos no tumba el
+túnel, y con él todo lo que publica.
+
+```yaml title="/opt/cloudflared/docker-compose.yml"
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - cloudflared_nw
+
+networks:
+  cloudflared_nw:
+    name: cloudflared_nw
+    driver: bridge
+```
+
+```bash title="/opt/cloudflared/.env"
+CLOUDFLARE_TUNNEL_TOKEN=
+```
+
+```bash
+sudo chmod 600 /opt/cloudflared/.env
+cd /opt/cloudflared && docker compose up -d
+docker logs cloudflared --tail 5
+```
+
+El registro debe mostrar `Registered tunnel connection`, y en Cloudflare el
+conector pasa a **Connected**.
+
+## Conectar una aplicación
+
+El túnel solo alcanza lo que está en su red de Docker. Cada servicio que quieras
+publicar se une a `cloudflared_nw`, que **posee el compose del túnel**, así que
+ese es el primero en arrancar:
+
+```yaml title="Compose de cualquier servicio publicado"
+services:
+  mi-app:
+    networks:
+      - cloudflared_nw
+
+networks:
+  cloudflared_nw:
+    external: true
+    name: cloudflared_nw
+```
+
+<Aside type="caution">
+`external: true` significa «doy por hecho que existe». Si el stack de la
+aplicación arranca antes de que el túnel haya corrido nunca, falla con
+`network cloudflared_nw declared as external, but could not be found`.
+</Aside>
+
+Después, en el túnel: **Public Hostname → Add**.
+
+| Campo | Valor |
+| --- | --- |
+| Subdomain y Domain | El nombre que quieres publicar |
+| Service URL | `http://nombre-del-contenedor:puerto` |
+
+El protocolo **va dentro de la URL**: sin `http://` el formulario rechaza el
+valor con `Invalid service URL format`. Si ya existía un registro DNS con ese
+nombre, Cloudflare lo convierte en un `CNAME` a `<id>.cfargotunnel.com`. Si no lo
+hace, edítalo a mano con el proxy activado (nube naranja): sin él, el túnel no
+funciona.
+
+## Verificar
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://servicio.midominio.com/
+```
+
+Un `200`, o una redirección `30x` de la propia aplicación, indica que el tráfico
+llega. Un `502`, un `530` o un timeout apuntan al túnel o al destino.
+
+## Servir archivos estáticos
+
+El túnel solo reenvía tráfico: **no sirve archivos**. Para una web estática
+sigue haciendo falta un servidor, y [Caddy](/docker/caddy/) vale. La diferencia
+es que detrás de un túnel habla HTTP plano dentro de la red de Docker, sin
+certificados. Con `http://` delante de la dirección, Caddy no pide certificado ni
+redirige a HTTPS:
+
+```txt title="/opt/caddy/Caddyfile"
+http://misitio.midominio.com {
+	root * /usr/share/caddy/misitio
+	file_server
+	encode gzip zstd
+}
+```
+
+Y el *Public Hostname* apunta a `http://caddy:80`; Caddy tiene que estar también
+en `cloudflared_nw`.
+
+<Aside type="caution">
+Si el bloque **no** lleva `http://`, Caddy contesta en el puerto 80 con una
+redirección a HTTPS, el túnel la sigue y se forma un bucle de redirecciones.
+</Aside>
+
+## Cerrar los puertos
+
+Cuando todo sale por el túnel, ya no hace falta publicar el 80 ni el 443:
+
+1. Quita `ports: "80:80"` y `"443:443"` del compose del proxy.
+2. Borra las reglas de UFW y, si lo hubiera, el reenvío del router.
+3. Comprueba que no escucha nada:
+
+```bash
+ss -tlnp | grep -E ':(80|443)\b'
+```
+
+No debe salir ninguna línea.
+
+<Aside type="note" title="UFW no basta">
+Docker publica los puertos con sus propias reglas de iptables, que se aplican
+**antes** que las de UFW: un puerto con `ports:` en el compose está abierto aunque
+UFW diga lo contrario. Lo que decide es que no haya `ports:`.
+</Aside>
+
+## Cosas a tener en cuenta
+
+- **Dependencia.** Si cae `cloudflared` o Cloudflare, cae la web.
+  `restart: unless-stopped` cubre lo primero.
+- **IP del visitante.** Llega en `X-Forwarded-For` y `CF-Connecting-IP`. Una
+  aplicación que limite por IP debe leerla de ahí; con un proxy en medio (Caddy,
+  por ejemplo) la cabecera puede perderse y todos los visitantes parecer uno.
+- **Otros protocolos.** TCP y UDP (un servidor de Minecraft, Wings de
+  Pterodactyl) no se publican con un túnel HTTP.
+- **Reglas** (redirecciones, cabeceras, caché): se hacen en Cloudflare →
+  *Rules*, no en un archivo. No quedan versionadas, así que conviene anotarlas.
