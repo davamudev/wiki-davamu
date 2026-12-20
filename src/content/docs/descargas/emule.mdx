@@ -1,0 +1,84 @@
+---
+title: eMule
+description: Configuración de eMule — servidores, límites de conexión, puertos y opciones de búsqueda.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+## Instalación
+
+Siguiente a todo. No hay nada que decidir durante la instalación.
+
+## Servidores
+
+| Servidor | IP | Puerto |
+| --- | --- | --- |
+| eMule Sunrise | `176.123.5.89` | 4725 |
+| eMule Security | `45.82.80.155` | 5687 |
+| GrupoTS Server | `145.239.2.134` | 4661 |
+| !! Sharing-Devils No.1 !! | `91.208.162.87` | 4232 |
+| !! Sharing-Devils No.2 !! | `85.239.33.123` | 4232 |
+| !! Sharing-Devils No.3 !! | `91.208.162.55` | 4232 |
+
+<Aside type="note">
+Las IP de los servidores de eMule cambian con cierta frecuencia. Si uno deja de
+conectar, lo más probable es que haya cambiado de dirección, no que esté caído.
+</Aside>
+
+## Buscar
+
+Método de búsqueda: **Global (Servidores)**.
+
+## Opciones
+
+### Conexión
+
+Límites de conexión:
+
+| Ajuste | Valor |
+| --- | --- |
+| Bajada | 100000 KB/s |
+| Subida | 10000 KB/s |
+
+Puertos:
+
+| Protocolo | Puerto |
+| --- | --- |
+| TCP | 64678 |
+| UDP | 62866 |
+
+Activar **Kad** y **eD2K**.
+
+<Aside type="note">
+Los puertos pueden ser cualquiera. Se puede usar **UPnP** para no tener que
+abrirlos manualmente en el router, pero entonces UPnP debe estar habilitado en el
+propio router.
+</Aside>
+
+### Servidor
+
+Activar:
+
+- Actualizar la lista de servidores al conectar a un servidor
+- Actualizar la lista de servidores al conectar un cliente
+
+### Files
+
+Activar:
+
+- Buscar enlaces eD2K en el portapapeles
+
+## Comprobar que la conexión es correcta
+
+<Steps>
+
+1. En la barra de estado, los iconos de **eD2K** y **Kad** deben aparecer en
+   verde. Amarillo significa ID baja.
+
+2. Si sale **ID baja**, el puerto TCP no está llegando: revisa la redirección en
+   el router (o que UPnP esté activo) y el cortafuegos de Windows.
+
+3. Con ID alta, las descargas arrancan bastante antes y se puede subir a más
+   clientes a la vez.
+
+</Steps>
