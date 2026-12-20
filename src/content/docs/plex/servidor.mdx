@@ -1,0 +1,184 @@
+---
+title: Servidor
+description: Montaje de Plex en Docker, nomenclatura de episodios, reparación de la base de datos y API.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+![Plex](/img/plex/plex.png)
+
+## Montaje con Docker
+
+Ejemplo de compose:
+
+```yaml title="/opt/plex-server/plex-compose.yaml"
+services:
+  plex:
+    image: plexinc/pms-docker:plexpass
+    container_name: plex
+    restart: always
+    environment:
+      - TZ=Europe/Madrid
+      - PUID=1000
+      - PGID=988
+      - ALLOWED_NETWORKS=192.168.0.0/16,172.0.0.0/8
+    volumes:
+      - /opt/plex-server/:/config
+      - /mnt/disco1/:/media/disco1/
+      - /mnt/disco2/:/media/disco2/
+      - /mnt/disco3/:/media/disco3/
+    devices:
+      - /dev/dri:/dev/dri
+    networks:
+      - plex_nw
+    ports:
+      - "32400:32400"
+
+networks:
+  plex_nw:
+    name: plex_nw
+    driver: bridge
+```
+
+Qué hace cada pieza:
+
+| Clave | Para qué |
+| --- | --- |
+| `image: ...:plexpass` | Tag que activa las funciones de Plex Pass. Sin suscripción, usa `:latest` |
+| `PUID` / `PGID` | Usuario y grupo con los que el contenedor lee los discos. Deben coincidir con los del host (`id tu-usuario`) |
+| `ALLOWED_NETWORKS` | Redes que entran sin pasar por `plex.tv`. Mantiene el servidor accesible en la LAN aunque se caiga internet o te quedes sin conexión |
+| `/opt/plex-server/:/config` | Toda la configuración, la base de datos y los metadatos. **Es lo que hay que respaldar** |
+| `devices: /dev/dri` | Expone la iGPU al contenedor para transcodificar por hardware |
+| `32400:32400` | El único puerto que necesita Plex |
+
+<Aside type="note" title="Transcodificación por hardware">
+La aceleración por hardware necesita dos cosas a la vez: **Plex Pass** y el
+`devices: - /dev/dri:/dev/dri` de arriba, que es lo que da acceso a la iGPU de
+Intel.
+
+Después hay que activarla en la interfaz, en *Ajustes → Transcodificador →
+Usar aceleración por hardware cuando esté disponible*.
+</Aside>
+
+<Aside type="caution">
+Los discos se montan con la barra final (`/mnt/disco1/:/media/disco1/`) y las
+bibliotecas de Plex apuntan a las rutas **de dentro** del contenedor
+(`/media/disco1/...`), no a las del host. Si cambias el mapeo, Plex pierde de
+vista la biblioteca entera.
+</Aside>
+
+Los servicios que acompañan a Plex (ya sea Tautulli, seerr...) se conectan a esta misma
+red `plex_nw` para poder hablar con él por su nombre de contenedor, sin pasar
+por la IP del host.
+
+## Reglas en el cortafuegos (UFW)
+
+Plex necesita su puerto abierto a internet para que las apps de fuera de casa
+—móvil, tele, navegador— conecten directamente con el servidor en vez de tirar
+del relay de plex.tv, que limita la calidad:
+
+```bash
+sudo ufw allow 32400/tcp     # Plex Media Server
+sudo ufw reload
+```
+
+Es el único de la lista que se abre a `Anywhere` sin ir detrás del proxy
+inverso: el protocolo de Plex no es solo HTTP y el cliente espera hablar con el
+puerto directamente. El contenedor va en la red `plex_nw` y publica solo ese
+puerto. En el router hace falta la redirección equivalente del
+`32400/tcp` hacia la IP del servidor, y en *Ajustes → Red → Acceso remoto* que
+Plex lo dé por bueno.
+
+<Aside type="note">
+Los puertos de descubrimiento en la red local (`32410-32414/udp` y el `1900/udp`
+de DLNA) los declara la imagen pero el compose **no los publica**: solo mapea el
+`32400`. El descubrimiento automático desde otros equipos de la casa por tanto
+no funciona; se le pone al cliente la IP del servidor a mano y listo. Publicarlos
+significaría añadirlos a `ports:`, no abrirlos en UFW.
+</Aside>
+
+<Aside type="caution">
+Aquí la regla de UFW es sobre todo documentación. El contenedor publica el
+`32400` con `ports:`, y **Docker escribe sus reglas de iptables antes de que UFW
+opine**, así que el puerto está accesible aunque borres la regla. Lo que de
+verdad decide si Plex se ve desde fuera es la redirección del router; para
+cerrarlo del todo hay que quitar el mapeo del compose o restringirlo en
+`DOCKER-USER`. Está explicado en
+[UFW](/linux/configuracion/#qué-reglas-hacen-falta-y-en-qué-orden).
+</Aside>
+
+Los servicios que acompañan a Plex —[Tautulli](/plex/tautulli/) y compañía— no
+necesitan regla propia: van en la red `plex_nw`, hablan con Plex por su nombre
+de contenedor y, si hay que llegar a ellos desde fuera, se publican por el
+[proxy inverso](/docker/caddy/) reutilizando el 443.
+
+
+## Nomenclatura de episodios
+
+Plex interpreta el nombre del archivo, así que la numeración resuelve dos casos
+que si no dan problemas:
+
+| Situación | Cómo nombrarlo | Qué hace Plex |
+| --- | --- | --- |
+| Un archivo contiene **dos episodios** | `S01E09-E10` | Los muestra como dos episodios, ambos reproducibles |
+| Dos archivos son **un solo episodio** | `S01E01 - part1`, `S01E01 - part2` | Los unifica en una sola entrada |
+
+Para renombrar en masa están los
+[scripts de archivos](/plex/scripts-archivos/) y las
+[expresiones de FileBot](/plex/filebot/).
+
+## Verificar, reparar y optimizar la base de datos
+
+Se usa [DBRepair.sh](https://github.com/ChuckPa/DBRepair), que hay que colocar
+en la carpeta donde viven las bases de datos de Plex:
+
+```
+/opt/plex-server/Library/Application Support/Plex Media Server/Plug-in Support/Databases
+```
+
+Y ejecutarlo **desde dentro del contenedor**:
+
+```bash
+docker exec -it plex /bin/bash
+cd "/opt/plex-server/Library/Application Support/Plex Media Server/Plug-in Support/Databases/"
+./DBRepair.sh stop auto start exit
+```
+
+Cronjob para automatizarlo el día 1 de cada mes a las 7:00:
+
+```txt
+0 7 1 * * docker exec plex /bin/bash -c "cd '/opt/plex-server/Library/Application Support/Plex Media Server/Plug-in Support/Databases/' && ./DBRepair.sh stop auto start exit"
+```
+
+<Aside type="caution">
+`DBRepair.sh` para el servidor mientras trabaja. Programarlo de madrugada evita
+cortar reproducciones en curso.
+</Aside>
+
+## API de Plex
+
+### Obtener el token
+
+<Steps>
+
+1. En la interfaz web, abrir **Obtener información** sobre cualquier contenido.
+
+2. Pulsar **Ver XML**.
+
+3. En la URL que se abre, el parámetro `X-Plex-Token` al final es el token.
+
+</Steps>
+
+La [guía oficial](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/)
+detalla otras formas de conseguirlo.
+
+<Aside type="danger">
+El token da acceso completo a la cuenta. No lo pegues en repositorios ni en
+capturas; en los scripts, léelo de una variable de entorno.
+</Aside>
+
+### Listar usuarios
+
+```
+https://plex.tv/api/users?X-Plex-Token=TU_TOKEN
+```

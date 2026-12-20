@@ -1,0 +1,357 @@
+---
+title: FileBot — expresiones
+description: Expresiones de renombrado para películas y series, con el formato exacto que espera la biblioteca.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+Las expresiones están probadas con la **versión portable 4.8.5** de FileBot. La
+lista completa de placeholders está en la
+[documentación oficial de naming](https://www.filebot.net/naming.html).
+
+## Películas
+
+### Estándar
+
+```txt title="Ejemplo"
+Transformers La venganza de los caídos (2009) - [1920x1080 FHD 1080p HDR x265 10b AC3.Spanish.English Subs.Spanish.English] {tmdb-8373}
+```
+
+<details>
+<summary>Ver la expresión <code>pelicula.groovy</code></summary>
+
+```groovy title="pelicula.groovy"
+{ny} - 
+[
+{resolution} 
+{
+    r = {resolution}
+    r.width > 2560 || r.height > 1440 ? 'UHD' :
+    r.width > 1920 || r.height > 1080 ? 'QHD' :
+    r.width > 1280 || r.height > 720  ? 'FHD' :
+    r.width > 1024 || r.height > 576  ? 'HD'  : 'SD'
+} 
+{vf} 
+{hdr} 
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc == 'AV 1' ? 'AV1' : 
+    vc
+} 
+{bitdepth == 10 ? '10b' : null} 
+{
+    ac ? ac + '.' : null
+}{
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    audioLanguages ? audioLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.') : null
+}
+{
+    ' Subs.' + textLanguages.ISO3B*.upper().collect{
+        def langMap = [
+            'ENG': 'English',
+            'SPA': 'Spanish',
+            'FRE': 'French',
+            'GER': 'German',
+            'ITA': 'Italian',
+            'JPN': 'Japanese',
+            'KOR': 'Korean',
+            'POR': 'Portuguese',
+            'RUS': 'Russian',
+            'CHI': 'Chinese',
+            'ARA': 'Arabic',
+            'TUR': 'Turkish'
+        ]
+        langMap[it] ?: it
+    }.join('.')
+}
+]
+{ ' {tmdb-' + tmdbid + '}' }
+```
+
+</details>
+
+### Hispamula
+
+```txt title="Ejemplo"
+Transformers.La.venganza.de.los.caídos.(2009).(Michael.Bay).WEB-DL.Spanish.English.(Subs.Spanish.English).FHD.1080p.HDR.x265.10b.AC3.by.User
+```
+
+<details>
+<summary>Ver la expresión <code>pelicula_hispamula.groovy</code></summary>
+
+```groovy title="pelicula_hispamula.groovy"
+{n.space('.')}.
+({y}).
+({director.space('.')}).
+WEB-DL.
+{
+    // Mapeo de códigos ISO3B a nombres completos de audio
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    audioLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.')
+}.
+(Subs.{
+    // Mapeo de códigos ISO3B a nombres completos de subtítulos
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    textLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.')
+}).
+{
+    r = {resolution}
+    r.width > 2560 || r.height > 1440 ? 'UHD' :
+    r.width > 1920 || r.height > 1080 ? 'QHD' :
+    r.width > 1280 || r.height > 720  ? 'FHD' :
+    r.width > 1024 || r.height > 576  ? 'HD'  : 'SD'
+}.
+{vf}.
+{hdr != null ? hdr + '.' : '.'}
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc == 'AV 1' ? 'AV1' : 
+    vc
+}.
+{bitdepth == 10 ? '10b.' : null}
+{ac}.
+by.User
+```
+
+</details>
+
+### Con poca información
+
+```txt title="Ejemplo"
+Transformers La venganza de los caídos (2009) - [1920x1080 HDR x265 10b AC3] {tmdb-8373}
+```
+
+<details>
+<summary>Ver la expresión <code>pelicula_con_poca_info.groovy</code></summary>
+
+```groovy title="pelicula_con_poca_info.groovy"
+{ny} - 
+[
+{resolution} 
+{hdr} 
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc
+} 
+{bitdepth == 10 ? '10b' : null} 
+{ac ? ac : null}
+]
+{ ' {tmdb-' + id + '}' }
+```
+
+</details>
+
+## Series
+
+### Estándar
+
+```txt title="Ejemplo"
+Peaky Blinders (2013) - S01E03 - Episodio 3 [1920x1080 FHD 1080p HDR x265 10b AC3.Spanish.English Subs.Spanish.English] {tmdb-60574}
+```
+
+<details>
+<summary>Ver la expresión <code>serie.groovy</code></summary>
+
+```groovy title="serie.groovy"
+{ny} - {s00e00} - {t} 
+[
+{resolution} 
+{
+    r = {resolution}
+    r.width > 2560 || r.height > 1440 ? 'UHD' :
+    r.width > 1920 || r.height > 1080 ? 'QHD' :
+    r.width > 1280 || r.height > 720  ? 'FHD' :
+    r.width > 1024 || r.height > 576  ? 'HD'  : 'SD'
+} 
+{vf} 
+{hdr} 
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc
+} 
+{bitdepth == 10 ? '10b' : null} 
+{ac ? ac : null}.
+{
+    // Mapeo de códigos ISO3B a nombres completos de audio
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    audioLanguages ? audioLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.') : null
+}
+{
+    ' Subs.' + textLanguages.ISO3B*.upper().collect{
+        def langMap = [
+            'ENG': 'English',
+            'SPA': 'Spanish',
+            'FRE': 'French',
+            'GER': 'German',
+            'ITA': 'Italian',
+            'JPN': 'Japanese',
+            'KOR': 'Korean',
+            'POR': 'Portuguese',
+            'RUS': 'Russian',
+            'CHI': 'Chinese',
+            'ARA': 'Arabic',
+            'TUR': 'Turkish'
+        ]
+        langMap[it] ?: it
+    }.join('.')
+}
+]
+{ ' {tmdb-' + id + '}' }
+```
+
+</details>
+
+### Hispamula
+
+```txt title="Ejemplo"
+Peaky.Blinders.(2013).-.1x03.-.Episodio 3.-.WEB-DL.Spanish.English.(Subs.Spanish.English).FHD.1080p.HDR.x265.10b.AC3.by.User
+```
+
+<details>
+<summary>Ver la expresión <code>serie_hispamula.groovy</code></summary>
+
+```groovy title="serie_hispamula.groovy"
+{ny.space('.')}.-.
+{sxe}.-.
+{t}.-.
+WEB-DL.
+{
+    // Mapeo de códigos ISO3B a nombres completos de audio
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    audioLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.')
+}.
+(Subs.{
+    // Mapeo de códigos ISO3B a nombres completos de subtítulos
+    def langMap = [
+        'ENG': 'English',
+        'SPA': 'Spanish',
+        'FRE': 'French',
+        'GER': 'German',
+        'ITA': 'Italian',
+        'JPN': 'Japanese',
+        'KOR': 'Korean',
+        'POR': 'Portuguese',
+        'RUS': 'Russian',
+        'CHI': 'Chinese',
+        'ARA': 'Arabic',
+        'TUR': 'Turkish'
+    ]
+    textLanguages.ISO3B*.upper().collect{ langMap[it] ?: it }.join('.')
+}).
+{
+    r = {resolution}
+    r.width > 2560 || r.height > 1440 ? 'UHD' :
+    r.width > 1920 || r.height > 1080 ? 'QHD' :
+    r.width > 1280 || r.height > 720  ? 'FHD' :
+    r.width > 1024 || r.height > 576  ? 'HD'  : 'SD'
+}.
+{vf}.
+{hdr != null ? hdr + '.' : '.'}
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc == 'AV 1' ? 'AV1' : 
+    vc
+}.
+{bitdepth == 10 ? '10b.' : null}
+{ac}.
+by.User
+```
+
+</details>
+
+### Con poca información
+
+```txt title="Ejemplo"
+Peaky Blinders (2013) - S01E03 - Episodio 3 [1920x1080 HDR x265 10b AC3] {tmdb-60574}
+```
+
+<details>
+<summary>Ver la expresión <code>serie_con_poca_info.groovy</code></summary>
+
+```groovy title="serie_con_poca_info.groovy"
+{ny} - {s00e00} - {t} 
+[
+{resolution} 
+{hdr} 
+{
+    vc == 'HEVC' ? 'x265' : 
+    vc == 'AVC' ? 'x264' : 
+    vc
+} 
+{bitdepth == 10 ? '10b' : null} 
+{ac ? ac : null}
+]
+{ ' {tmdb-' + id + '}' }
+```
+
+</details>

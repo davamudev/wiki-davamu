@@ -1,0 +1,157 @@
+---
+title: Tautulli
+description: Cortar reproducciones según condiciones, notificar novedades de la biblioteca a Telegram y recuperar un usuario borrado.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+## Cortar reproducciones (kill stream)
+
+El script `kill_stream.py` se dispara desde las notificaciones de Tautulli y
+corta la sesión del usuario cuando se cumple una condición.
+
+No es un script propio: es el de
+[JBOPS](https://github.com/blacktwin/JBOPS/blob/master/killstream/kill_stream.py),
+la colección oficiosa de scripts para Tautulli. Se usa tal cual, sin
+modificaciones, así que lo que hay que documentar es cómo está configurado, no
+su código: toda la configuración va por argumentos, sin tocar el archivo.
+
+<Aside type="tip">
+Si lo actualizas desde el repositorio, revisa que los argumentos de abajo sigan
+existiendo: `--jbop` ha cambiado de opciones entre versiones.
+</Aside>
+
+### Configuración
+
+![Configuration](/img/tautulli/configuration.png)
+
+### Triggers
+
+![Triggers](/img/tautulli/triggers.png)
+
+### Conditions
+
+![Conditions](/img/tautulli/conditions.png)
+
+### Argumentos
+
+En **Arguments → Playback Start**:
+
+```txt
+--jbop stream --username {username} --sessionId {session_id} --killMessage 'Solo se permite 2 reproducciones simultaneas.'
+```
+
+### Casos de uso configurados
+
+**Máximo 2 usuarios simultáneos**
+
+| | |
+| --- | --- |
+| Triggers | `Playback Start` |
+| Conditions | `User Streams` is greater than `2` |
+| Arguments | `--jbop stream --username {username} --sessionId {session_id} --killMessage 'Solo se permite 2 reproducciones simultaneas.'` |
+
+**Sin transcodificar a 720p o menos**
+
+| | |
+| --- | --- |
+| Triggers | `Playback Start`, `Pause`, `Decision Change` |
+| Conditions | `Stream Location` is `WAN`, `Video Decision` is `transcode`, `Stream Video Resolution` is `sd` |
+| Condition Logic | `{1} and {2} and {3}` |
+| Arguments | `--jbop stream --username {username} --sessionId {session_id} --killMessage 'Solo se permite la reproducción con calidad original.'` |
+
+**Solo calidad original**
+
+| | |
+| --- | --- |
+| Triggers | `Playback Start`, `Pause`, `Decision Change` |
+| Conditions | `Stream Location` is `WAN`, `Quality Profile` is not `original` |
+| Condition Logic | `{1} and {2}` |
+| Arguments | `--jbop stream --username {username} --sessionId {session_id} --killMessage 'Solo se permite la reproducción con calidad original.'` |
+
+**Sin transcodificar 4K**
+
+| | |
+| --- | --- |
+| Triggers | `Playback Start`, `Decision Change` |
+| Conditions | `Video Decision` is `transcode`, `Library Name` contains `4K` |
+| Condition Logic | `{1} and {2}` |
+| Arguments | `--jbop stream --username {username} --sessionId {session_id} --killMessage 'Tu dispositivo no puede reproducir 4K.'` |
+
+<Aside type="tip">
+El `killMessage` es lo único que ve el usuario. Merece la pena que explique el
+motivo: ahorra el mensaje de «se me ha cortado» al rato.
+</Aside>
+
+## Notificar novedades a Telegram
+
+Notificación que se lanza al añadirse contenido nuevo. El cuerpo usa las
+etiquetas `<movie>`, `<show>`, `<season>` y `<episode>` para que Tautulli elija
+el bloque según el tipo de contenido:
+
+```html
+<movie>
+<b>Se ha añadido nuevo contenido a <a href="{plex_url}">{library_name}</a>.</b>
+
+🎬  <b>Título:</b> <i>{title} ({year})</i>
+
+<b>SINOPSIS:</b>
+<i>{summary}</i>
+
+🛈 <b>Más información:</b>
+🔗  - <a href="{imdb_url}"><b>Enlace a IMDB</b></a>
+🔗  - <a href="{thetvdb_url}"><b>Enlace a TVDB</b></a>
+</movie>
+<show>
+<b>Se ha añadido nuevo contenido a <a href="{plex_url}">{library_name}</a>.</b>
+
+📺  <b>Título:</b> <i>{show_name} ({show_year})</i>
+
+<b>SINOPSIS:</b>
+<i>{summary}</i>
+
+🛈 <b>Más información:</b>
+🔗  - <a href="{imdb_url}"><b>Enlace a IMDB</b></a>
+🔗  - <a href="{thetvdb_url}"><b>Enlace a TVDB</b></a>
+</show>
+<season>
+<b>Se ha añadido nuevo contenido a <a href="{plex_url}">{library_name}</a>.</b>
+
+📺  <b>Título:</b> <i>{show_name} ({show_year})</i>
+🌀  <b>Temporada:</b> <i>{season_num}</i>
+
+<b>SINOPSIS:</b>
+<i>{summary}</i>
+
+🛈 <b>Más información:</b>
+🔗  - <a href="{imdb_url}"><b>Enlace a IMDB</b></a>
+🔗  - <a href="{thetvdb_url}"><b>Enlace a TVDB</b></a>
+</season>
+<episode>
+<b>Se ha añadido nuevo contenido a <a href="{plex_url}">{library_name}</a>.</b>
+
+📺  <b>Título:</b> <i>{show_name} ({show_year})</i>
+🔢  <b>Episodio:</b> <i>{season_num}x{episode_num00} - "{episode_name}"</i>
+
+<b>SINOPSIS:</b>
+<i>{summary}</i>
+
+🛈 <b>Más información:</b>
+🔗  - <a href="{imdb_url}"><b>Enlace a IMDB</b></a>
+🔗  - <a href="{thetvdb_url}"><b>Enlace a TVDB</b></a>
+</episode>
+<artist>Artista</artist>
+<album>Álbum</album>
+<track>Canción</track>
+```
+
+<Aside type="note">
+El agente de notificación de Telegram debe tener el modo **HTML** activado; con
+Markdown, las etiquetas `<b>` y `<i>` se envían literales.
+</Aside>
+
+## Recuperar un usuario borrado
+
+Si un usuario se eliminó de la base de datos de Tautulli y quieres volver a
+monitorizarlo, el procedimiento está en la
+[FAQ oficial de Tautulli](https://github.com/Tautulli/Tautulli/wiki/Frequently-Asked-Questions#general-q12).

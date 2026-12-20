@@ -1,0 +1,982 @@
+---
+title: Scripts de administración
+description: "Qué hace cada script de administración de Plex y qué necesita para funcionar: metadatos técnicos, series desactualizadas, usuarios inactivos, subtítulos forzados y directorios grandes."
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+Se ejecutan desde un entorno virtual de Python en `/opt/plex-server/venv`, para
+no ensuciar el Python del sistema. El procedimiento para crearlo y usarlo es el
+mismo que para cualquier script del servidor y está en
+[Linux → Configuración](/linux/configuracion/#python-entornos-virtuales):
+
+```bash
+source /opt/plex-server/venv/bin/activate
+python analizarMultimedia.py /ruta/a/analizar
+deactivate
+```
+
+## Qué necesita cada uno
+
+No todos dependen de lo mismo: dos ni siquiera hablan con Plex, y uno necesita
+**Tautulli levantado** o no arranca.
+
+| Script | Necesita |
+| --- | --- |
+| [Analizar contenido](#analizar-contenido-y-extraer-metadatos-técnicos) | `ffprobe` (FFmpeg) · `pandas` + `openpyxl` · acceso a los archivos. **No usa Plex** |
+| [Series desactualizadas](#identificar-series-desactualizadas) | Plex y su token · **API key de TMDb** · `requests` + `tqdm` |
+| [Usuarios inactivos](#remover-usuarios-inactivos) | Plex y su token · **Tautulli y su API key** · `plexapi` + `requests` |
+| [Subtítulos forzados](#subtítulos-forzados-sin-la-etiqueta-forced) | `ffmpeg` · acceso de escritura a los archivos. **No usa Plex**. Bash, no Python |
+| [Directorios grandes](#buscar-directorios-grandes) | Nada: `du`, `awk` y `find`, que ya están |
+
+Lo que hay que instalar en el entorno virtual:
+
+```bash
+source /opt/plex-server/venv/bin/activate
+pip install pandas openpyxl requests tqdm plexapi
+```
+
+Y lo del sistema, que no va en el entorno virtual:
+
+```bash
+sudo apt install ffmpeg     # trae ffmpeg y ffprobe
+```
+
+<Aside type="caution">
+**El de usuarios inactivos no funciona sin Tautulli.** El «último visto» de cada
+cuenta no lo da Plex: sale de la API de Tautulli (`get_users_table`), que es
+quien lleva el histórico. Si Tautulli está parado o la API key está vacía, el
+script sale con `Tautulli API 'get_users_table' request failed` **sin borrar a
+nadie** —falla en seguro, no a medias—. La instalación de Tautulli está en
+[su página](/plex/tautulli/).
+</Aside>
+
+<Aside type="tip">
+Los tokens y las API keys van en blanco en el código de esta página **a
+propósito**. Rellénalos en tu copia, nunca aquí: un token de Plex da acceso a
+toda la biblioteca. Cómo sacar el de Plex está en
+[Servidor → Obtener el token](/plex/servidor/#obtener-el-token).
+</Aside>
+
+## Analizar contenido y extraer metadatos técnicos
+
+Recorre un directorio y saca los metadatos técnicos de cada archivo de vídeo:
+resolución, códec, pistas de audio y subtítulos.
+
+**Necesita** `ffprobe`, `pandas` y `openpyxl`. No habla con Plex: lee los
+archivos directamente, así que sirve para cualquier carpeta.
+
+```bash
+analizarMultimedia.py /ruta/a/analizar
+```
+
+**Resultado**: un `resultados.xlsx` con una fila por archivo.
+
+<details>
+<summary>Ver el código de <code>analizarMultimedia.py</code></summary>
+
+```python title="analizarMultimedia.py"
+"""
+Script para analizar archivos de video en un directorio y extraer metadatos técnicos.
+
+Características:
+- Recorre un directorio (y sus subdirectorios) buscando archivos de video (.mp4, .mkv, .avi, etc.).
+- Usa ffprobe para obtener información técnica de cada archivo:
+    - Codec de video y resolución
+    - Bitrate de video y bitrate total
+    - Duración y tamaño del archivo
+    - Idiomas de las pistas de audio
+    - Idiomas de los subtítulos
+- Muestra los resultados por consola (formateados con pprint).
+- Exporta los resultados a un archivo Excel llamado 'resultados.xlsx'.
+
+Requisitos:
+- Python 3
+- ffprobe (parte de FFmpeg) instalado y accesible desde la línea de comandos
+- Librerías: pandas
+
+Uso:
+    python script.py /ruta/a/la/carpeta
+"""
+
+import os
+import subprocess
+import json
+import pandas as pd
+def get_video_info(filepath):
+    try:
+        cmd = [
+            'ffprobe',
+            '-v', 'quiet',
+            '-print_format', 'json',
+            '-show_format',
+            '-show_streams',
+            filepath
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        info = json.loads(result.stdout)
+
+        format_info = info.get('format', {})
+        streams = info.get('streams', [])
+
+        video_stream = next((s for s in streams if s['codec_type'] == 'video'), None)
+        audio_streams = [s for s in streams if s['codec_type'] == 'audio']
+        subtitle_streams = [s for s in streams if s['codec_type'] == 'subtitle']
+
+        # Datos principales
+        filename = os.path.basename(filepath)
+        size_mb = round(os.path.getsize(filepath) / (1024 * 1024), 2)
+        duration = float(format_info.get('duration', 0))
+        total_bitrate = int(format_info.get('bit_rate', 0)) // 1000 if format_info.get('bit_rate') else None
+
+        # Video
+        video_codec = video_stream.get('codec_name') if video_stream else 'N/A'
+        video_bitrate = int(video_stream.get('bit_rate', 0)) // 1000 if video_stream and video_stream.get('bit_rate') else 'N/A'
+        resolution = f"{video_stream.get('width')}x{video_stream.get('height')}" if video_stream else 'N/A'
+
+        # Audios
+        audios = []
+        for a in audio_streams:
+            codec = a.get('codec_name', 'unknown')
+            bitrate = int(a.get('bit_rate', 0)) // 1000 if a.get('bit_rate') else 'N/A'
+            lang = a.get('tags', {}).get('language', 'und')
+            audios.append(f"{codec} ({lang}) - {bitrate} kbps")
+
+        # Subtítulos
+        subtitles = []
+        for s in subtitle_streams:
+            lang = s.get('tags', {}).get('language', 'und')
+            subtitles.append(lang)
+
+        return {
+            'Nombre': filename,
+            'Codec de video': video_codec,
+            'Bitrate de video (kbps)': video_bitrate,
+            'Bitrate total (kbps)': total_bitrate,
+            'Duración (s)': round(duration, 2),
+            'Resolución': resolution,
+            'Tamaño (MB)': size_mb,
+            'Idiomas de audio': audios,
+            'Subtítulos': subtitles
+        }
+
+    except Exception as e:
+        return {'error': str(e), 'archivo': filepath}
+
+
+def scan_directory(directory):
+    all_info = []
+    video_files = []
+    for root, _, files in os.walk(directory):
+        for file in files:
+            if file.lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.flv', '.webm')):
+                video_files.append(os.path.join(root, file))
+
+    total = len(video_files)
+    for idx, filepath in enumerate(video_files, 1):
+        print(f"[{idx}/{total}] Analizando: {os.path.basename(filepath)}", end='\r', flush=True)
+        info = get_video_info(filepath)
+        all_info.append(info)
+    print()
+    return all_info
+
+if __name__ == '__main__':
+    import argparse
+    import pprint
+
+    parser = argparse.ArgumentParser(description="Extrae metadatos de archivos de video.")
+    parser.add_argument('directorio', help='Ruta al directorio a analizar')
+    args = parser.parse_args()
+
+    resultados = scan_directory(args.directorio)
+
+    for r in resultados:
+        pprint.pprint(r)
+        print('-' * 80)
+
+    # Convertimos los campos de listas a strings para que pandas no los rechace
+    for r in resultados:
+        for key in ['Idiomas de audio', 'Subtítulos']:
+            if isinstance(r.get(key), list):
+                r[key] = ', '.join(r[key])
+
+    # Guardamos en Excel
+    df = pd.DataFrame(resultados)
+    df.to_excel('resultados.xlsx', index=False)
+    print("✅ Resultados guardados en 'resultados.xlsx'")
+```
+
+</details>
+
+## Identificar series desactualizadas
+
+Compara lo que hay en el servidor con lo que TMDb dice que existe, para detectar
+temporadas o episodios que faltan.
+
+**Necesita** Plex con su token y una **API key de TMDb**, que se saca gratis en
+[su panel de ajustes](https://www.themoviedb.org/settings/api). Sin ella el
+script no puede comparar nada.
+
+```bash
+plex_tmdb_checker.py
+```
+
+**Resultado**: la comparación por consola. Qué se muestra exactamente depende de
+los ajustes del propio script.
+
+<details>
+<summary>Ver el código de <code>plex_tmdb_checker.py</code></summary>
+
+```python title="plex_tmdb_checker.py"
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+📺 Script de comparación de series entre Plex y TMDb
+
+Este script automatiza la comparación del contenido de series almacenadas en tu servidor Plex
+con la información oficial de TMDb (The Movie Database). Las funcionalidades principales son:
+
+✅ Recorre todas las secciones de tipo 'show' de Plex (excepto las excluidas).
+✅ Obtiene el listado de series y sus temporadas/episodios disponibles en Plex.
+✅ Consulta TMDb para obtener los datos reales de temporadas/episodios emitidos.
+✅ Compara la estructura de episodios/temporadas entre ambas fuentes.
+✅ Muestra qué temporadas o episodios están faltando en tu biblioteca.
+✅ Admite configuración de exclusiones, filtros y concurrencia con múltiples hilos.
+✅ Incluye manejo de errores y timeouts para evitar cuelgues por errores de red.
+TODO: Hay 2 series "Aguas turbias" y cuando se hace la verificación en tmdb no coinciden, 
+la idea es que utilice el id de la serie al buscar en vez del titulo en sí para evitar falsos positivos (?)
+
+Requisitos:
+- Plex debe estar accesible en red y permitir autenticación con token.
+- Necesitas una API key válida de TMDb.
+"""
+
+import requests
+import xml.etree.ElementTree as ET
+import html
+from datetime import datetime
+from tqdm import tqdm
+import sys
+import concurrent.futures
+
+# 🔧 Configuración
+PLEX_URL = "http://IP_DEL_HOST:32400"
+PLEX_TOKEN = ""
+TMDB_API_KEY = ""
+HEADERS = {"X-Plex-Token": PLEX_TOKEN}
+HTTP_TIMEOUT = 10  # ⏱️ Timeout para solicitudes HTTP
+
+# 🎛️ Filtros y opciones
+PLEX_SHOW_SEASON_0 = False
+TMDB_SHOW_SEASON_0 = False
+TMDB_IGNORE_EMPTY_SEASONS = True
+SHOW_MISSING_ONLY = True
+MAX_WORKERS = 8
+EXCLUDE_SERIES = [
+    # Ejemplo:
+    # Deportes
+    "Fórmula 1", 
+    "MotoGP", 
+    # Programas
+    "¡Guaypaut!",
+    "Clandestino",
+    "Empeños A Lo Bestia"
+]
+ 
+EXCLUDE_SECTIONS = []
+DEBUG_MODE = False
+
+
+def log_message(level, message, log_list):
+    """
+    Añade un mensaje al log coloreado dependiendo del nivel.
+    """
+    log_entry = ""
+    if level == "INFO":
+        log_entry = f"\033[37m{message}"
+    elif level == "DEBUG" and DEBUG_MODE:
+        log_entry = f"\033[96m{message}"
+    if log_entry:
+        log_list.append(log_entry)
+
+
+def safe_get(url, headers=None):
+    """
+    Realiza una solicitud HTTP GET segura con timeout y manejo de errores.
+    Devuelve la respuesta si es válida, o None si falla.
+    """
+    try:
+        return requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+    except requests.exceptions.RequestException as e:
+        if DEBUG_MODE:
+            print(f"\033[91m[ERROR] Error de conexión: {e} → {url}")
+        return None
+
+
+def get_plex_series_sections():
+    """
+    Obtiene todas las secciones de tipo 'show' en Plex (series).
+    """
+    url = f"{PLEX_URL}/library/sections"
+    r = safe_get(url, headers=HEADERS)
+    if not r:
+        return {}
+
+    root = ET.fromstring(r.text)
+    # Filtramos solo las secciones de tipo 'show'
+    return {
+        directory.attrib["key"]: directory.attrib["title"]
+        for directory in root.findall(".//Directory")
+        if directory.attrib.get("type") == "show"
+    }
+
+
+def get_series_metadata(section_id):
+    """
+    Obtiene todas las series de una sección de Plex.
+    Devuelve una lista de tuplas con (title, original_title, year, show_id).
+    """
+    url = f"{PLEX_URL}/library/sections/{section_id}/all"
+    r = safe_get(url, headers=HEADERS)
+    if not r:
+        return []
+
+    root = ET.fromstring(r.text)
+    series = []
+    for directory in root.findall(".//Directory"):
+        title = html.unescape(directory.attrib.get("title", ""))
+        original_title = html.unescape(directory.attrib.get("originalTitle", title))
+        year = directory.attrib.get("year")
+        show_id = directory.attrib.get("ratingKey")
+        if title and show_id:
+            series.append((title, original_title, year, show_id))
+    return series
+
+#def get_tmdb_tv_info(name, year=None, logs):
+# A veces no encuentra la serie porque la fecha de estreno fue el año anterior
+def get_tmdb_tv_info(name, year, logs):
+    """
+    Busca en TMDb una serie por nombre y opcionalmente año.
+    Devuelve el ID de TMDb o None si no se encuentra.
+    """
+
+    # Procedemos con la búsqueda normal
+    base_url = "https://api.themoviedb.org/3/search/tv"
+    query = f"?api_key={TMDB_API_KEY}&query={name}"
+    if year:
+        query += f"&first_air_date_year={year}"
+
+    r = safe_get(base_url + query)
+    if not r:
+        return None
+        
+    key = f"{name} ({year})"
+    data = r.json()
+    if data.get('results'):
+        # Verificamos si el primer resultado es adecuado, sino buscamos más
+        best_match = data['results'][0]
+        tmdb_id = best_match['id']
+        
+        # Si hay varios resultados, se añade un log para indicar que se han encontrado varias coincidencias
+        if len(data['results']) > 1:
+            log_message("DEBUG", f"⚠️ Se han encontrado múltiples resultados en tmdb para: {key}. Usando la mejor coincidencia (TMDb ID): {tmdb_id}", logs)
+            #log_message("DEBUG", f"⚠️ No se encontró {key} en el diccionario de IDs. Usando la mejor coincidencia (TMDb ID): {tmdb_id}", logs)
+        
+        return tmdb_id
+    else:
+        log_message("DEBUG", f"❌ No se han encontrado resultados en tmdb para: {key}", logs)
+    return None
+
+
+def get_tmdb_episodes(tv_id):
+    """
+    Obtiene el número de episodios por temporada desde TMDb.
+    Ignora temporadas sin emitir o futuras (dependiendo config).
+    """
+    url = f"https://api.themoviedb.org/3/tv/{tv_id}?api_key={TMDB_API_KEY}"
+    r = safe_get(url)
+    if not r:
+        return {}
+
+    data = r.json()
+    seasons = {}
+    today = datetime.today().date()
+
+    for s in data.get('seasons', []):
+        sn = s['season_number']
+        if sn == 0 and not TMDB_SHOW_SEASON_0:
+            continue
+
+        season_url = f"https://api.themoviedb.org/3/tv/{tv_id}/season/{sn}?api_key={TMDB_API_KEY}"
+        sr = safe_get(season_url)
+        if not sr:
+            continue
+
+        sdata = sr.json()
+        valid_episodes = 0
+        for ep in sdata.get('episodes', []):
+            ep_air_date = ep.get('air_date')
+            ep_num = ep.get('episode_number')
+            # Validamos que el episodio ya se ha emitido
+            if ep_air_date:
+                try:
+                    ep_date = datetime.strptime(ep_air_date, "%Y-%m-%d").date()
+                    if ep_date <= today:
+                        valid_episodes += 1
+                except ValueError:
+                    continue
+
+        # Ignoramos temporadas vacías si está activado
+        if TMDB_IGNORE_EMPTY_SEASONS and valid_episodes == 0:
+            continue
+
+        seasons[sn] = valid_episodes
+    return seasons
+
+
+def get_plex_seasons_and_episodes(show_id):
+    """
+    Devuelve un diccionario con el número de episodios por temporada en Plex.
+    """
+    url = f"{PLEX_URL}/library/metadata/{show_id}/children"
+    r = safe_get(url, headers=HEADERS)
+    if not r:
+        return {}
+
+    root = ET.fromstring(r.text)
+    seasons = {}
+    for season in root.findall(".//Directory"):
+        season_index = int(season.attrib.get("index", 0))
+        if season_index == 0 and not PLEX_SHOW_SEASON_0:
+            continue
+        child_count = int(season.attrib.get("leafCount", 0))
+        seasons[season_index] = child_count
+    return seasons
+
+
+def compare_series(title, original_title, year, show_id):
+    """
+    Compara los datos entre Plex y TMDb para una serie concreta.
+    Devuelve una lista de logs informativos o de errores.
+    """
+    logs = []
+    tv_id = get_tmdb_tv_info(title, year, logs)
+    if not tv_id and original_title and original_title != title:
+        tv_id = get_tmdb_tv_info(original_title, year, logs)
+        log_message("DEBUG", f"⚠️ Buscando '{title} ({year})' por título original: {original_title} ({year})", logs)
+    
+    # Intentamos año +1
+    if not tv_id and year:
+        try:
+            year_plus_one = int(year) + 1
+            tv_id = get_tmdb_tv_info(title, year_plus_one, logs)
+            if tv_id:
+                log_message("DEBUG", f"⚠️ Encontrado '{title} ({year})' en TMDb usando año +1: {year_plus_one}", logs)
+        except ValueError:
+            log_message("INFO", f"⚠️ Año inválido para sumar +1: '{year}'", logs)
+    
+    # Intentamos original_title y año +1
+    if not tv_id and original_title and original_title != title and year:
+        try:
+            year_plus_one = int(year) + 1
+            tv_id = get_tmdb_tv_info(original_title, year_plus_one, logs)
+            if tv_id:
+                log_message("DEBUG", f"⚠️ Encontrado '{original_title} ({year})' en TMDb usando año +1: {year_plus_one}", logs)
+        except ValueError:
+            log_message("INFO", f"⚠️ Año inválido para sumar +1: '{year}'", logs)
+    
+    # Si no se encuentra de ninguna manera
+    if not tv_id:
+        log_message("INFO", f"⚠️ No se encontró en TMDb: {title} ({year})", logs)
+        return logs
+    
+
+    tmdb_seasons = get_tmdb_episodes(tv_id)
+    plex_seasons = get_plex_seasons_and_episodes(show_id)
+
+    # Detectamos temporadas faltantes
+    missing_seasons = [s for s in tmdb_seasons if s not in plex_seasons]
+    # Detectamos si hay diferencia de episodios en temporadas comunes
+    missing_episodes = any(
+        tmdb_seasons.get(s, 0) != plex_seasons.get(s, 0)
+        for s in tmdb_seasons if s in plex_seasons
+    )
+
+    if SHOW_MISSING_ONLY:
+        if not (missing_seasons or missing_episodes):
+            return logs
+
+    log_message("INFO", f"🔎 Procesando serie: {title} ({year})", logs)
+    log_message("INFO", f"✅ TMDb ID encontrado: {tv_id}", logs)
+    log_message("INFO", f"📊 Comparando temporadas:", logs)
+    log_message("INFO", f"  TMDb → {tmdb_seasons}", logs)
+    log_message("INFO", f"  Plex → {plex_seasons}", logs)
+
+    for s in missing_seasons:
+        log_message("INFO", f"  🔻 Falta temporada {s}", logs)
+    if missing_episodes:
+        log_message("INFO", f"  🔻 Faltan episodios en alguna temporada de {title}.", logs)
+    
+    log_message("INFO", f"\n", logs)
+    return logs
+
+
+def submit_task(executor, func, *args):
+    """
+    Envuelve el envío de tareas al threadpool con manejo de errores.
+    """
+    try:
+        return executor.submit(func, *args)
+    except Exception as e:
+        print(f"Error al ejecutar tarea: {e}")
+        return None
+
+
+def main():
+    """
+    Función principal del script. Ejecuta la comparación de cada serie en cada sección.
+    """
+    sections = get_plex_series_sections()
+    for sid, section_name in sections.items():
+        if sid in EXCLUDE_SECTIONS:
+            continue
+
+        log_list = []
+        log_message("INFO", f"📂 Procesando sección {section_name} (id {sid})...", log_list)
+        shows = get_series_metadata(sid)
+        log_message("INFO", f"🕧 Series encontradas: {len(shows)}", log_list)
+        log_message("INFO", f"\n", log_list)
+        with tqdm(total=len(shows), desc=f"Procesando {section_name}", ncols=100, unit=" serie", file=sys.stdout) as pbar:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = []
+                for title, original_title, year, show_id in shows:
+                    if title in EXCLUDE_SERIES:
+                        pbar.update(1)
+                        continue
+                    future = submit_task(executor, compare_series, title, original_title, year, show_id)
+                    if future:
+                        futures.append(future)
+                for future in concurrent.futures.as_completed(futures):
+                    result_logs = future.result()
+                    log_list.extend(result_logs)
+                    pbar.update(1)
+
+        for log in log_list:
+            print(log)
+        log_message("INFO", f"✅ Sección {section_name} procesada completamente.", log_list)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+</details>
+
+<Aside type="caution" title="Falsos positivos conocidos">
+El script está haciendo una búsqueda por título en lugar de validar contra el
+`tmdb_id` que ya lleva el nombre de la carpeta. Con títulos genéricos —«Roma»,
+«Salvajes»— compara contra la obra equivocada.
+</Aside>
+
+## Remover usuarios inactivos
+
+Elimina a los usuarios que llevan X días sin actividad. Se lanza a través del
+wrapper, que además deja un `.log` con quién se ha borrado.
+
+**Necesita [Tautulli](/plex/tautulli/) funcionando**, además de Plex y su token:
+el «último visto» de cada cuenta lo lleva Tautulli, no Plex.
+
+```bash
+./run_remove_inactive_users.sh
+```
+
+Programado el día 1 de cada mes:
+
+```txt
+0 0 1 * * /opt/plex-server/scripts/run_remove_inactive_users.sh >> /tmp/cron_remove_users.log 2>&1
+```
+
+<details>
+<summary>Ver el código de <code>remove_inactive_users.py</code> y su lanzador</summary>
+
+```python title="remove_inactive_users.py"
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""Unshare or Remove users who have been inactive for X days. Prints out last seen for all users.
+
+Just run.
+
+Comment out `remove_friend(username)` and `unshare(username)` to test.
+"""
+from __future__ import print_function
+from __future__ import unicode_literals
+from sys import exit
+from requests import Session
+from datetime import datetime
+from plexapi.server import PlexServer, CONFIG
+
+
+# EDIT THESE SETTINGS #
+PLEX_URL = 'http://IP_DEL_HOST:32400/'
+PLEX_TOKEN = ''
+TAUTULLI_URL = 'http://IP_DEL_HOST:8181/'
+TAUTULLI_APIKEY = ''
+
+REMOVE_LIMIT = 30  # Days
+UNSHARE_LIMIT = 90  # Days
+
+USERNAME_IGNORE = ['usuario', 'otroUsuario']
+IGNORE_NEVER_SEEN = False
+DRY_RUN = False # Prueba en seco, si se pone a True simula el proceso pero no remueve a nadie
+# EDIT THESE SETTINGS #
+
+# CODE BELOW #
+
+PLEX_URL = PLEX_URL or CONFIG.data['auth'].get('server_baseurl')
+PLEX_TOKEN = PLEX_TOKEN or CONFIG.data['auth'].get('server_token')
+TAUTULLI_URL = TAUTULLI_URL or CONFIG.data['auth'].get('tautulli_baseurl')
+TAUTULLI_APIKEY = TAUTULLI_APIKEY or CONFIG.data['auth'].get('tautulli_apikey')
+USERNAME_IGNORE = [username.lower() for username in USERNAME_IGNORE]
+SESSION = Session()
+# Ignore verifying the SSL certificate
+SESSION.verify = False  # '/path/to/certfile'
+# If verify is set to a path to a directory,
+# the directory must have been processed using the c_rehash utility supplied with OpenSSL.
+if not SESSION.verify:
+    # Disable the warning that the request is insecure, we know that...
+    from urllib3 import disable_warnings
+    from urllib3.exceptions import InsecureRequestWarning
+    disable_warnings(InsecureRequestWarning)
+
+SERVER = PlexServer(baseurl=PLEX_URL, token=PLEX_TOKEN, session=SESSION)
+ACCOUNT = SERVER.myPlexAccount()
+SECTIONS = [section.title for section in SERVER.library.sections()]
+PLEX_USERS = {user.id: user.title for user in ACCOUNT.users()}
+PLEX_USERS.update({int(ACCOUNT.id): ACCOUNT.title})
+IGNORED_UIDS = [uid for uid, username in PLEX_USERS.items() if username.lower() in USERNAME_IGNORE]
+IGNORED_UIDS.extend((int(ACCOUNT.id), 0))
+# Get the Tautulli history.
+PARAMS = {
+    'cmd': 'get_users_table',
+    'order_column': 'last_seen',
+    'order_dir': 'asc',
+    'length': 200,
+    'apikey': TAUTULLI_APIKEY
+}
+TAUTULLI_USERS = []
+try:
+    GET = SESSION.get(TAUTULLI_URL.rstrip('/') + '/api/v2', params=PARAMS).json()['response']['data']['data']
+    for user in GET:
+        if user['user_id'] in IGNORED_UIDS:
+            continue
+        elif IGNORE_NEVER_SEEN and not user['last_seen']:
+            continue
+        TAUTULLI_USERS.append(user)
+except Exception as e:
+    exit("Tautulli API 'get_users_table' request failed. Error: {}.".format(e))
+
+
+def time_format(total_seconds):
+    # Display user's last history entry
+    days = total_seconds // 86400
+    hours = (total_seconds - days * 86400) // 3600
+    minutes = (total_seconds - days * 86400 - hours * 3600) // 60
+    seconds = total_seconds - days * 86400 - hours * 3600 - minutes * 60
+    result = ("{} día{}, ".format(days, "s" if days != 1 else "") if days else "") + \
+             ("{} hora{}, ".format(hours, "s" if hours != 1 else "") if hours else "") + \
+             ("{} minuto{}, ".format(minutes, "s" if minutes != 1 else "") if minutes else "") + \
+             ("{} segundo{}, ".format(seconds, "s" if seconds != 1 else "") if seconds else "")
+    return result.strip().rstrip(',')
+
+
+NOW = datetime.today()
+for user in TAUTULLI_USERS:
+    OUTPUT = []
+    USERNAME = user['friendly_name']
+    UID = user['user_id']
+    if not user['last_seen']:
+        TOTAL_SECONDS = None
+        OUTPUT = '{} nunca ha usado el servidor'.format(USERNAME)
+    else:
+        TOTAL_SECONDS = int((NOW - datetime.fromtimestamp(user['last_seen'])).total_seconds())
+        OUTPUT = '{} fue visto por última vez hace {}'.format(USERNAME, time_format(TOTAL_SECONDS))
+
+    if UID not in PLEX_USERS.keys():
+        print('{}, su registro permanece en Tautulli, pero ya no es usuario de Plex. Omitiendo...'.format(OUTPUT))
+        continue
+
+    TOTAL_SECONDS = TOTAL_SECONDS or 86400 * UNSHARE_LIMIT
+    if TOTAL_SECONDS >= (REMOVE_LIMIT * 86400):
+        if DRY_RUN:
+            print('{}, y sería removido.'.format(OUTPUT))
+        else:
+            print('{}, y ha alcanzado el umbral de inactividad. Removiendo...'.format(OUTPUT))
+            ACCOUNT.removeFriend(PLEX_USERS[UID])
+    elif TOTAL_SECONDS >= (UNSHARE_LIMIT * 86400):
+        if DRY_RUN:
+            print('{}, y se descompartiría las bibliotecas.'.format(OUTPUT))
+        else:
+
+            for server in ACCOUNT.user(PLEX_USERS[UID]).servers:
+                if server.machineIdentifier == SERVER.machineIdentifier and server.sections():
+                    print('{}, y ha alcanzado el umbral de contenido sin visualizar. Descompartiendo bibliotecas.'.format(OUTPUT))
+                    ACCOUNT.updateFriend(PLEX_USERS[UID], SERVER, SECTIONS, removeSections=True)
+                else:
+                    print("{}, ya se le ha descompartido las bibliotecas, pero no ha llegado al umbral."
+                          "Omitiendo...".format(OUTPUT))
+```
+
+```bash title="run_remove_inactive_users.sh"
+#!/bin/bash
+
+# Definir las rutas
+VENV_PATH="/opt/plex-server/scripts/venv/bin/activate"
+SCRIPT_PATH="/opt/plex-server/scripts/remove_inactive_users.py"
+LOG_FILE="/opt/plex-server/scripts/remove_inactive_users.log"
+ERROR_LOG_DIR="/opt/plex-server/scripts/error_logs"  # Directorio para logs de errores
+
+# Función para escribir en el log principal
+log_message() {
+    echo "$1" >> "$LOG_FILE"
+}
+
+# Función para escribir en el log de errores
+log_error() {
+    local ERROR_MESSAGE="$1"
+    local ERROR_FILE="${ERROR_LOG_DIR}/error_$(date '+%Y%m%d%H%M%S').log"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - ERROR: $ERROR_MESSAGE" >> "$ERROR_FILE"
+}
+
+# Crear el directorio de logs de errores si no existe
+mkdir -p "$ERROR_LOG_DIR"
+
+# Comprobar si el entorno virtual existe
+if [[ ! -f "$VENV_PATH" ]]; then
+    log_error "Entorno virtual no encontrado en $VENV_PATH"
+    exit 1
+fi
+
+# Comprobar si el script de Python existe
+if [[ ! -f "$SCRIPT_PATH" ]]; then
+    log_error "El script de Python no se encuentra en $SCRIPT_PATH"
+    exit 1
+fi
+
+# Añadir la fecha y hora al log
+log_message " " 
+log_message "*****************************************************"
+log_message "$(date '+%Y-%m-%d %H:%M:%S') - Iniciando ejecución del script"
+log_message "*****************************************************"
+
+# Activar entorno virtual
+source "$VENV_PATH" || { log_error "Error al activar el entorno virtual"; exit 1; }
+
+# Ejecutar el script de Python
+python3 "$SCRIPT_PATH" >> "$LOG_FILE" 2>&1 || { log_error "Error al ejecutar el script de Python"; exit 1; }
+
+# Finalizar y registrar en el log principal con el formato que mencionaste
+log_message "*********"
+log_message "Script finalizado"
+log_message "*********"
+
+# Desactivar entorno virtual
+deactivate || { log_error "Error al desactivar el entorno virtual"; exit 1; }
+```
+
+</details>
+
+## Subtítulos forzados sin la etiqueta `forced`
+
+Localiza los archivos que tienen una pista de subtítulos forzados sin marcar
+como tal —Plex entonces no la selecciona sola— y, opcionalmente, la marca.
+
+**Necesita** `ffmpeg` y permiso de escritura sobre los archivos: al marcar la
+pista reescribe el contenedor. Es Bash, no Python: no hace falta el entorno
+virtual. Tampoco habla con Plex.
+
+```bash
+./subtitulos_noforced.sh
+```
+
+<Aside type="caution">
+El script marca **la primera** pista de subtítulos como forzada, que es lo
+habitual pero no siempre cierto. Conviene revisar la propuesta antes de aplicar
+los cambios.
+</Aside>
+
+<details>
+<summary>Ver el código de <code>subtitulos_noforced.sh</code></summary>
+
+```bash title="subtitulos_noforced.sh"
+#!/bin/bash
+#
+# ================================================================
+# 🎬 SCRIPT: Verificación y ajuste de subtítulos forzados en español
+# ================================================================
+#
+# 🔹 DESCRIPCIÓN:
+# Este script analiza todos los archivos de vídeo (.mkv y .mp4) dentro del directorio
+# especificado en la variable `files`, buscando si contienen pistas de subtítulos
+# forzados en español. En caso de que no los tengan, puede mostrar información
+# detallada sobre las pistas disponibles y, opcionalmente, usar FFmpeg para marcar
+# automáticamente la primera pista de subtítulos existente como "forzada" y "por defecto".
+#
+# 🔹 FUNCIONALIDADES:
+# 1. Recorre todos los archivos multimedia del directorio y subcarpetas.
+# 2. Omite automáticamente los archivos definidos en `ARCHIVOS_OMITIDOS`.
+# 3. Verifica si existen subtítulos forzados en español.
+# 4. Permite mostrar información detallada de todas las pistas de subtítulos.
+# 5. (Opcional) Ejecuta FFmpeg para modificar los archivos y establecer
+#    una pista de subtítulos como “forzada” (sin volver a codificar el vídeo).
+# 6. Informa al final cuántos archivos no tenían subtítulos forzados en español.
+#
+# 🔹 VARIABLES DE CONFIGURACIÓN:
+#   - files: Ruta base donde buscar los archivos multimedia.
+#   - SHOW_SUBTITLES (true/false): 
+#       Muestra en consola los archivos que ya contienen subtítulos forzados.
+#   - SHOW_DETAILS (true/false): 
+#       Muestra detalles técnicos de las pistas de subtítulos encontradas.
+#   - EXECUTE_FFMPEG (true/false): 
+#       Si está activo, ejecuta FFmpeg para marcar automáticamente la primera pista
+#       de subtítulos como forzada y por defecto. Hay que ver que la primera pista
+#        sea una pista de subtitulos forzados en Español, entonces tiene sentido lanzar
+#        el script con esta opción a True para que se establezca como forzados en Español.
+#
+# 🔹 DEPENDENCIAS:
+#   - ffmpeg (necesario para analizar y modificar las pistas de subtítulos)
+#
+# 🔹 SALIDA:
+#   - Muestra en consola los resultados del análisis.
+#   - Indica cuántos archivos no tienen subtítulos forzados.
+#   - Si EXECUTE_FFMPEG=true, crea temporalmente un archivo “- DONE.mkv”
+#     que reemplaza al original una vez modificado correctamente.
+#
+# ================================================================
+# 🧩 Autor: [Tu nombre o alias]
+# 📅 Fecha: Octubre 2025
+# ================================================================
+
+
+
+no_subtitles_count=0
+files="/mnt/disco2/peliculas/"
+
+ARCHIVOS_OMITIDOS=(
+    # Español
+    "Apocalipsis Z - el principio del fin (2024) - [1920x800 1080p HD HEVC EAC3].mkv"
+    "Celda 211 (2009) - [1920x1040 1080p x264 AC3].mkv"
+    "Contraataque (2025) - [1920x800 1080p HD x265 EAC3].mkv"
+)
+
+SHOW_SUBTITLES=false
+SHOW_DETAILS=false
+EXECUTE_FFMPEG=false
+
+es_omitido() {
+    local archivo="$1"
+    for omitido in "${ARCHIVOS_OMITIDOS[@]}"; do
+        if [[ "$archivo" == "$omitido" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+mostrar_detalles_subtitulos() {
+    local archivo="$1"
+    local salida_ffmpeg="$2"
+
+    echo "🔍 Pistas:"
+    pistas_subtitulos=$(echo "$salida_ffmpeg" | grep -i "Subtitle")
+
+    while IFS= read -r pista; do
+        [ -z "$pista" ] && continue
+        echo "  $pista"
+
+        detalle_salida=$(ffmpeg -i "$archivo" 2>&1)
+        detalle=$(echo "$detalle_salida" | grep -A 10 "$pista" | grep "NUMBER_OF_FRAMES")
+
+        if [ -n "$detalle" ]; then
+            echo "      $detalle"
+        fi
+    done <<< "$pistas_subtitulos"
+}
+
+mapfile -t lista_archivos < <(find "$files" -type f \( -iname "*.mkv" -o -iname "*.mp4" \) | sort)
+
+for archivo in "${lista_archivos[@]}"; do
+    if es_omitido "$(basename "$archivo")"; then
+        echo "🔇 El archivo '$(basename "$archivo")' está omitido."
+        continue
+    fi
+
+    salida_ffmpeg=$(ffmpeg -i "$archivo" 2>&1)
+
+    subtitulos_forzados=$(echo "$salida_ffmpeg" | grep -i "Subtitle" | grep -i "forced" | grep -i "spa")
+
+    if [[ -n "$subtitulos_forzados" ]]; then
+        if [ "$SHOW_SUBTITLES" = true ]; then
+            echo "✅ $archivo"
+            echo "➡️ Español forzados: '$subtitulos_forzados'"
+
+            if [ "$SHOW_DETAILS" = true ]; then
+                mostrar_detalles_subtitulos "$archivo" "$salida_ffmpeg"
+            fi
+        fi
+    else
+        echo "❌ $archivo (Sin subtítulos forzados en español)"
+        ((no_subtitles_count++))
+
+        if [ "$SHOW_DETAILS" = true ]; then
+            mostrar_detalles_subtitulos "$archivo" "$salida_ffmpeg"
+        fi
+
+        if [ "$EXECUTE_FFMPEG" = true ]; then
+            subtitulos_info=$(echo "$salida_ffmpeg" | grep -i "Subtitle")
+            if [[ -n "$subtitulos_info" ]]; then
+                echo "⚙️ Estableciendo la primera pista de subtítulos como forzada para: $archivo"
+                
+                nuevo_archivo="${archivo%.mkv} - DONE.mkv"
+                echo "👀 Nuevo archivo a crear (- DONE.mkv): $nuevo_archivo"
+                echo "🔧 Comando ffmpeg que se ejecutará: ffmpeg -i \"$archivo\" -threads 2 -map 0 -c copy -disposition:s:0 default+forced \"$nuevo_archivo\" >/dev/null 2>&1"
+
+                ffmpeg -i "$archivo" \
+                    -map 0 -c copy \
+                    -disposition:s 0 \
+                    -disposition:s:0 default+forced \
+                    -metadata:s:s:0 title="Español Forzados" \
+                    -metadata:s:s:0 language=spa \
+                    "$nuevo_archivo"
+
+                if [ $? -eq 0 ]; then
+                    rm "$archivo"
+                    mv "$nuevo_archivo" "$archivo"
+                    echo "✅ Pista forzada establecida y archivo procesado: $archivo"
+                else
+                    echo "❌ Hubo un error al procesar: $archivo"
+                fi
+            fi
+        fi
+    fi
+done
+
+echo "🔢 Total de archivos sin subtítulos forzados en español: $no_subtitles_count"
+```
+
+</details>
+
+## Buscar directorios grandes
+
+Útil para detectar películas que se pasan de los 4 GB. **No necesita nada**:
+solo `du`, `awk` y `find`, que ya vienen con el sistema.
+
+```bash
+du -b --max-depth=1 \
+  | awk '$1 > 4*1024*1024*1024 {print substr($0, index($0,$2))}' \
+  | while read -r dir; do
+      echo -e "\n$dir ($(du -sh "$dir" | cut -f1))"
+      find "$dir" -maxdepth 1 -type f \( -iname "*.mkv" -o -iname "*.mp4" \)
+    done
+```

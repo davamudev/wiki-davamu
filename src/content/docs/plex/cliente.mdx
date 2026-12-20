@@ -1,0 +1,112 @@
+---
+title: Cliente
+description: La aplicación de Plex en Windows — decoders de Dolby que hay que instalar a mano y Rich Presence en Discord.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components'
+
+## Decoders de Dolby en Windows
+
+Windows no incluye varios decoders de Dolby por un asunto de licencias, así que
+la aplicación de Plex acaba transcodificando audio que debería reproducir tal
+cual. Se resuelve instalándolos desde la Microsoft Store:
+
+| Decoder | Formatos | Dónde aparece |
+| --- | --- | --- |
+| [Dolby Digital Plus](https://apps.microsoft.com/detail/9nvjqjbdkn97) | AC-3 y E-AC-3 | Prácticamente todo el contenido con audio 5.1 |
+| [Dolby AC-4](https://apps.microsoft.com/detail/9p7646qph1q0) | AC-4 | Contenido más reciente, sobre todo en UHD |
+
+Ambos son gratuitos, los publica Dolby como *decoder for PC OEMs* y se instalan
+desde la Store como cualquier otra aplicación. Después hay que reiniciar la
+aplicación de Plex para que los detecte.
+
+## Rich Presence en Discord
+
+![Rich Presence en Discord](/img/plex/discord/showcase.png)
+
+[DRPP](https://github.com/phin05/discord-rich-presence-plex) consulta la sesión
+activa de Plex y la publica como actividad en el perfil de Discord. Desde la
+versión 3 es un ejecutable independiente con icono en la bandeja del sistema y
+una interfaz web para configurarlo: ya no hace falta Python ni ningún script
+que lo envuelva.
+
+### Instalación
+
+<Steps>
+
+1. Descargar de las
+   [releases](https://github.com/phin05/discord-rich-presence-plex/releases/latest)
+   el ZIP de Windows (`drpp-vX.Y.Z-windows-amd64.zip`) y extraerlo en una
+   carpeta estable — la que elijas es donde vivirá el programa.
+
+2. Ejecutar `drpp.exe`. Aparece un icono en la bandeja del sistema.
+
+3. Abrir la interfaz web, desde el icono de la bandeja (**Web UI**) o en
+   [http://localhost:8040](http://localhost:8040).
+
+4. Pulsar **Add User** y completar la autenticación con la cuenta de Plex.
+
+</Steps>
+
+La configuración se guarda en `%APPDATA%\drpp\config.yml`, fuera de la carpeta
+del programa, así que actualizar a una versión nueva es sustituir
+`drpp.exe` y nada más.
+
+<Aside type="caution">
+La interfaz web es solo para uso local y no debe exponerse a internet. Por
+defecto rechaza las conexiones que vengan de fuera del propio equipo, pero
+tampoco tiene sentido abrirle un puerto en el router ni ponerla tras el proxy
+inverso.
+</Aside>
+
+### Privacidad en Discord
+
+Discord tiene que estar abierto **en el mismo equipo** y con la opción de
+compartir actividad activada, en *Ajustes → Configuración de actividad →
+Privacidad de la actividad*:
+
+![Ajuste de privacidad de actividad en Discord](/img/plex/discord/discord-activity-privacy.png)
+
+### Arrancar al iniciar sesión
+
+El programa no se registra solo en el arranque, así que se hace con una tarea
+programada:
+
+<Steps>
+
+1. Abrir el **Programador de tareas** y crear una tarea nueva.
+
+2. Pestaña **General**: *Run only when user is logged on* — hace falta la sesión
+   iniciada, porque Discord tiene que estar corriendo.
+
+3. Pestaña **Triggers**: nuevo desencadenador **At log on**.
+
+4. Pestaña **Actions**: nueva acción **Start a program**.
+
+   | Campo | Valor |
+   | --- | --- |
+   | Program/Script | `C:\mi\ruta\drpp\drpp.exe` |
+   | Start in | `C:\mi\ruta\drpp\` |
+
+5. Pestaña **Conditions**: desactivar todo. Las condiciones de energía y de red
+   por defecto impiden que la tarea arranque en un portátil con batería.
+
+6. Pestaña **Settings**:
+
+   - *Allow task to be run on demand*
+   - *If the running task does not end when requested, force it to stop*
+
+</Steps>
+
+### Comprobar que funciona
+
+<Steps>
+
+1. Ejecutar la tarea a mano desde el Programador de tareas (**Run**).
+
+2. Reproducir algo en Plex.
+
+3. El perfil de Discord debe mostrar la actividad en unos segundos. Si no
+   aparece, los logs en vivo están en la propia interfaz web.
+
+</Steps>

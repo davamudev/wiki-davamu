@@ -1,0 +1,585 @@
+---
+title: Scripts de archivos
+description: Organizar carpetas de películas y series, añadir el identificador de TMDb y corregir la numeración de episodios.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+
+Todos parten del nombre de los `.mkv`
+para deducir título, año e identificador de TMDb.
+
+## Crear la carpeta de una película
+
+Mueve el archivo a una carpeta con el nombre correcto, el año y el `tmdb-id`.
+
+```bash
+move_movie.py {path}
+```
+
+```txt title="Antes"
+/descargas/
+  └── Avatar (2009) - [1920x1080 x265 EAC3] {tmdb-19995}.mkv
+```
+
+```txt title="Después"
+/descargas/
+  └── Avatar (2009) {tmdb-19995}/
+      └── Avatar (2009) - [1920x1080 x265 EAC3] {tmdb-19995}.mkv
+```
+
+<details>
+<summary>Ver el código de <code>move_movie.py</code></summary>
+
+```python title="move_movie.py"
+#!/usr/bin/env python3
+
+import re
+import shutil
+from pathlib import Path
+
+"""
+Script: organize_movies.py
+Autor: —
+
+Descripción:
+-------------
+Este script organiza archivos de películas moviéndolos a una carpeta con el nombre correcto del título, el año y el ID de TMDb extraído del nombre del archivo `.mkv`.
+
+Funcionalidad:
+--------------
+- Busca archivos `.mkv` en el directorio especificado (no recursivo).
+- Extrae del nombre del archivo:
+    * Título de la película
+    * Año
+    * ID de TMDb (en formato {tmdb-XXXXX})
+- Crea una carpeta con el nombre: "Título de la película (Año) {tmdb-XXXXX}"
+- Mueve el archivo `.mkv` dentro de esa carpeta, manteniendo su nombre original.
+
+Ejemplo:
+--------
+Entrada original:
+    The Bad Guys (2019) - [1920x800 x265 EAC3] {tmdb-585831}.mkv
+
+Resultado esperado:
+    The Bad Guys (2019) {tmdb-585831}/The Bad Guys (2019) - [1920x800 x265 EAC3] {tmdb-585831}.mkv
+
+Uso:
+----
+Modo prueba (sin hacer cambios):
+    python3 organize_movies.py /ruta/a/peliculas --dry-run
+
+Aplicar cambios reales:
+    python3 organize_movies.py /ruta/a/peliculas
+"""
+
+
+# Regex para detectar archivos .mkv con TMDb
+TMDB_PATTERN = re.compile(r'^(?P<title>.+?) \((?P<year>\d{4})\).*?\{tmdb-(?P<id>\d+)\}\.mkv$', re.IGNORECASE)
+
+def organizar_archivos(ruta: Path, dry_run: bool = False):
+    for archivo in ruta.iterdir():
+        if archivo.is_file() and archivo.suffix.lower() == '.mkv':
+            match = TMDB_PATTERN.match(archivo.name)
+            if not match:
+                print(f"⚠️  Ignorado: {archivo.name}")
+                continue
+
+            title = match.group("title").strip()
+            year = match.group("year")
+            tmdb_id = match.group("id")
+
+            nueva_carpeta = ruta / f"{title} ({year}) {{tmdb-{tmdb_id}}}"
+
+            # Verificamos si ya está dentro de la carpeta deseada
+            if archivo.parent == nueva_carpeta:
+                print(f"✅ Ya está en su carpeta: {archivo.name}")
+                continue
+
+            if not nueva_carpeta.exists():
+                if dry_run:
+                    print(f"[dry-run] mkdir: {nueva_carpeta}")
+                else:
+                    nueva_carpeta.mkdir()
+                    print(f"📁 Carpeta creada: {nueva_carpeta}")
+
+            destino = nueva_carpeta / archivo.name
+            if dry_run:
+                print(f"[dry-run] mv: {archivo} -> {destino}")
+            else:
+                shutil.move(str(archivo), str(destino))
+                print(f"✅ Movido: {archivo.name} → {nueva_carpeta.name}/")
+
+if __name__ == "__main__":
+    import sys
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="Organiza archivos .mkv en carpetas con nombre y TMDb ID.")
+    parser.add_argument("directorio", type=Path, help="Directorio donde buscar los .mkv")
+    parser.add_argument("--dry-run", action="store_true", help="No realiza cambios, solo muestra lo que haría")
+
+    args = parser.parse_args()
+    organizar_archivos(args.directorio, dry_run=args.dry_run)
+```
+
+</details>
+
+## Crear la carpeta de una serie
+
+Igual que el anterior pero con la estructura de temporadas.
+
+```bash
+move_serie.py {path}
+```
+
+```txt title="Antes"
+/descargas/
+  └── Dark (2017) - S02E01 - Principios y finales [1920x1080 AV1 EAC3] {tmdb-70523}.mkv
+```
+
+```txt title="Después"
+/descargas/
+  └── Dark (2017) {tmdb-70523}/
+      └── Season 02/
+          └── Dark (2017) - S02E01 - Principios y finales [1920x1080 AV1 EAC3] {tmdb-70523}.mkv
+```
+
+<details>
+<summary>Ver el código de <code>move_serie.py</code></summary>
+
+```python title="move_serie.py"
+#!/usr/bin/env python3
+
+import re
+from pathlib import Path
+import shutil
+
+"""
+Descripción:
+-------------
+Este script organiza la estructura de carpetas de series en un directorio dado, renombrando las carpetas de las series y sus temporadas para que sigan un formato estandarizado basado en datos extraídos del nombre de los archivos `.mkv`.
+
+Funcionalidad:
+--------------
+- Busca archivos `.mkv` de series de TV dentro del directorio de forma recursiva.
+- Extrae del nombre del archivo:
+    * Título de la serie
+    * Año de estreno
+    * Temporada y episodio
+    * ID de TMDb (en formato {tmdb-XXXXX})
+- Renombra la carpeta de la serie a:  
+  `"Título de la serie (Año) {tmdb-XXXXX}"`
+- Renombra las carpetas de temporada dentro de cada serie a:  
+  `"Season XX"`, con el número de temporada en dos dígitos.
+- Evita renombrados repetidos para no generar mensajes duplicados.
+- Permite ejecutar en modo prueba (`--dry-run`) mostrando las acciones que se harían sin realizar cambios físicos en disco.
+
+Ejemplo de nombres:
+-------------------
+Archivo original:  
+Run the World (2021)/S01/Run The World (2021) - S01E02 - Episodio X {tmdb-123084}.mkv
+
+Carpeta serie renombrada:  
+`Run The World (2021) {tmdb-123084}`
+
+Carpeta temporada renombrada:  
+`Season 01`
+
+Archivo final:
+Run the World (2021) {tmdb-123084}/Season 01/Run The World (2021) - S01E02 - Episodio X {tmdb-123084}.mkv
+
+Uso:
+----
+Modo prueba (sin modificar nada):  
+    python3 script.py /ruta/a/series --dry-run
+
+Aplicar cambios reales:  
+    python3 script.py /ruta/a/series
+"""
+
+# Regex para el nombre del archivo de serie
+SERIE_PATTERN = re.compile(
+    r'^(?P<title>.+?) \((?P<year>\d{4})\) - S(?P<season>\d{2})E(?P<episode>\d{2})(?:-E\d{2})* - .+?\{tmdb-(?P<id>\d+)\}\.mkv$',
+    re.IGNORECASE
+)
+
+def normaliza_season(num):
+    return f"Season {int(num):02d}"
+
+def renombrar_estructura_series(directorio: Path, dry_run: bool = False):
+    # Primero recolectamos todos los archivos .mkv
+    archivos_mkv = list(directorio.rglob("*.mkv"))
+    
+    series_procesadas = set()
+    temporadas_procesadas = set()
+
+    for archivo in archivos_mkv:
+        match = SERIE_PATTERN.match(archivo.name)
+        if not match:
+            print(f"⚠️  Ignorado: {archivo.name}")
+            continue
+
+        title = match.group("title").strip()
+        year = match.group("year")
+        season = match.group("season")
+        tmdb_id = match.group("id")
+
+        season_dir = archivo.parent
+        serie_dir = season_dir.parent
+
+        nuevo_nombre_serie = f"{title} ({year}) {{tmdb-{tmdb_id}}}"
+        nuevo_nombre_season = normaliza_season(season)
+
+        # Nueva ruta definitiva de serie
+        nueva_ruta_serie = serie_dir.parent / nuevo_nombre_serie
+
+        # Renombrar serie si es necesario
+        if serie_dir not in series_procesadas:
+            if serie_dir.name != nuevo_nombre_serie:
+                if dry_run:
+                    print(f"[dry-run] mv serie: {serie_dir} -> {nueva_ruta_serie}")
+                else:
+                    try:
+                        serie_dir.rename(nueva_ruta_serie)
+                        print(f"📁 Serie renombrada: {serie_dir.name} → {nuevo_nombre_serie}")
+                    except Exception as e:
+                        print(f"❌ Error renombrando serie: {e}")
+                        continue
+            series_procesadas.add(serie_dir)
+
+        # Actualizar la ruta de la temporada después de renombrar la serie
+        if not dry_run and serie_dir.name != nuevo_nombre_serie:
+            season_dir = nueva_ruta_serie / season_dir.name
+
+        # Renombrar temporada si es necesario
+        nueva_ruta_season = nueva_ruta_serie / nuevo_nombre_season
+        if season_dir not in temporadas_procesadas:
+            if season_dir.name != nuevo_nombre_season:
+                if dry_run:
+                    print(f"[dry-run] mv season: {season_dir} -> {nueva_ruta_season}")
+                else:
+                    try:
+                        season_dir.rename(nueva_ruta_season)
+                        print(f"📁 Temporada renombrada: {season_dir.name} → {nuevo_nombre_season}")
+                    except Exception as e:
+                        print(f"❌ Error renombrando temporada: {e}")
+            temporadas_procesadas.add(season_dir)
+
+if __name__ == "__main__":
+    import sys
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="Renombra carpetas de series usando TMDb ID, título real y formato Season XX.")
+    parser.add_argument("directorio", type=Path, help="Ruta donde buscar series")
+    parser.add_argument("--dry-run", action="store_true", help="Muestra lo que haría sin aplicar cambios")
+
+    args = parser.parse_args()
+    renombrar_estructura_series(args.directorio, dry_run=args.dry_run)
+```
+
+</details>
+
+## Añadir el identificador de TMDb
+
+Renombra una carpeta ya existente añadiéndole el `tmdb-id` que sacan de los
+archivos que contiene.
+
+```bash
+rename_folder.py {path}
+```
+
+```txt title="Antes"
+/Avatar (2009)/
+  └── Avatar (2009) - [1920x1080 x265 EAC3] {tmdb-19995}.mkv
+```
+
+```txt title="Después"
+/Avatar (2009) {tmdb-19995}/
+  └── Avatar (2009) - [1920x1080 x265 EAC3] {tmdb-19995}.mkv
+```
+
+<details>
+<summary>Ver el código de <code>rename_folder.py</code></summary>
+
+```python title="rename_folder.py"
+#!/usr/bin/env python3
+"""
+rename_folder.py
+===============
+
+Script para renombrar carpetas de películas o series añadiendo el identificador TMDb
+extraído de los nombres de los archivos que contienen.
+
+Ejemplo de uso:
+• Carpeta: Adolescencia (2025)
+   ↳  [dry-run] Renombraría a: Adolescencia (2025) {tmdb-249042}
+
+Comando de prueba (quitar --dry-run para ejecutar):
+- python3 rename_tmdb.py <ruta> --dry-run
+
+Requisitos:
+- Python >= 3.8
+- Funciona en sistemas con pathlib y logging estándar.
+
+"""
+
+import argparse
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Optional, Set
+
+TMDB_PATTERN = re.compile(r"\{tmdb-(\d+)\}", re.IGNORECASE)
+
+
+def find_unique_tmdb_id(folder: Path) -> Optional[str]:
+    """
+    Recorre `folder` en profundidad y devuelve el ID TMDb único encontrado,
+    o None si no encuentra ninguno o encuentra varios distintos.
+    """
+    ids: Set[str] = set()
+    for root, _, files in os.walk(folder):
+        for fname in files:
+            match = TMDB_PATTERN.search(fname)
+            if match:
+                ids.add(match.group(1))
+                if len(ids) > 1:  # Suficiente para descartar la carpeta
+                    logging.warning(
+                        "   ↳  Encontrados IDs múltiples %s en %s. Carpeta omitida.",
+                        ids,
+                        folder,
+                    )
+                    return None
+        if ids:
+            break  # Ya tenemos (al menos) un id, no hace falta seguir
+    return ids.pop() if len(ids) == 1 else None
+
+
+def rename_folder(folder: Path, tmdb_id: str, dry_run: bool) -> None:
+    """
+    Renombra la carpeta si aún no incluye el id.
+    """
+    if f"{{tmdb-{tmdb_id}}}" in folder.name.lower():
+        logging.info("   ↳  Ya contiene el id, se omite.")
+        return
+
+    new_name = f"{folder.name} {{tmdb-{tmdb_id}}}"
+    new_path = folder.with_name(new_name)
+
+    if dry_run:
+        logging.info("   ↳  [dry-run] Renombraría a: %s", new_path)
+    else:
+        try:
+            folder.rename(new_path)
+            logging.info("   ↳  Renombrado a: %s", new_path)
+        except OSError as e:
+            logging.error("   ↳  ERROR al renombrar: %s", e)
+
+
+def process_library(root: Path, dry_run: bool) -> None:
+    """
+    Itera sobre las carpetas hijas de `root` y procesa cada una.
+    """
+    if not root.is_dir():
+        logging.error("La ruta %s no es un directorio válido.", root)
+        sys.exit(1)
+
+    logging.info("Iniciando proceso en: %s", root)
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        logging.info("• Carpeta: %s", entry.name)
+        tmdb_id = find_unique_tmdb_id(entry)
+        if tmdb_id:
+            rename_folder(entry, tmdb_id, dry_run)
+        else:
+            logging.warning("   ↳  No se pudo determinar id único, se omite.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Añade {tmdb-XXXXX} a carpetas de películas/series."
+    )
+    parser.add_argument(
+        "ruta",
+        type=Path,
+        help="Ruta que contiene las carpetas de películas o series.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="No cambia nada, solo muestra lo que haría.",
+    )
+    parser.add_argument(
+        "--log",
+        default="rename_tmdb.log",
+        help="Fichero de log (por defecto rename_tmdb.log).",
+    )
+
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)-8s %(message)s",
+        handlers=[
+            logging.FileHandler(args.log, encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+    process_library(args.ruta, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+</details>
+
+## Renumerar episodios
+
+Programas como StreamFab, Pazu, etc a veces descarga la numeración continua en lugar de reiniciarla por
+temporada. Este script lo corrige, con dos modos:
+
+```bash
+rename_episodes.py {path}
+```
+
+**Modo 1 — reiniciar la numeración dentro de la temporada.**
+Si la temporada 2 empieza en el episodio 14 cuando debería empezar en el 1:
+
+```txt title="Antes → Después"
+S02E14  →  S02E01
+```
+
+**Modo 2 — unificar temporadas partidas.**
+Si lo que en realidad es una sola temporada llegó dividido en varias, continúa la
+numeración de la primera. Con `S01E14` como último episodio de la temporada 1:
+
+```txt title="Antes → Después"
+S02E01  →  S01E15
+S02E14  →  S01E28
+```
+
+<details>
+<summary>Ver el código de <code>rename_episodes.py</code></summary>
+
+```python title="rename_episodes.py"
+import os
+import re
+from pathlib import Path
+
+# Script para renombrar automaticamente series descargadas por StreamFab, ideal para anime que viene con temporadas y episodios mal nombrados.
+
+# Context: 
+# - Modo 1: si la serie es solo 1 temporada, renombrar el S02E23 (episodio de temporada que no existe) por S01E49 (siguiente episodio de la temporada 1), 
+# ¿por qué? porque es el siguiente episodio que sigue, y así se deberían renombrar todos en relación al anterior episodio, incrementandolo. 
+#
+# - Modo 2: si la serie tiene varias temporadas, y en la temporada 2 comienza por el episodio S02E23, renombrarlo por S02E01, ¿por qué? porque es una nueva temporada 
+# y la siguiente sería la 2 y este en concreto sería el primer episodio de ella.
+
+# =========================
+# CONFIGURACIÓN
+# =========================
+DIRECTORIO = "."           # Carpeta donde están los episodios
+MODO = 1                   # 1 = Continuar numeración | 2 = Reset por temporada
+DRY_RUN = True             # True = Simulación | False = Ejecutar
+
+# Primer episodio que se quiere renombrar
+START_SEASON = 1
+START_EPISODE = 121
+
+# Continua desde donde?
+TARGET_SEASON = 1
+TARGET_EPISODE_START = 101
+# =========================
+
+# Acepta E01, E121, E610, E832, etc
+PATRON = re.compile(r"(S(\d{2})E(\d+))", re.IGNORECASE)
+
+def obtener_episodios():
+    episodios = []
+    for archivo in Path(DIRECTORIO).iterdir():
+        if archivo.is_file():
+            m = PATRON.search(archivo.name)
+            if m:
+                episodios.append({
+                    "path": archivo,
+                    "season": int(m.group(2)),
+                    "episode": int(m.group(3)),
+                    "match": m.group(1)
+                })
+    return sorted(episodios, key=lambda x: (x["season"], x["episode"]))
+
+
+episodios = obtener_episodios()
+
+episodios_filtrados = [
+    e for e in episodios
+    if (e["season"], e["episode"]) >= (START_SEASON, START_EPISODE)
+]
+
+if not episodios_filtrados:
+    print("❌ No se encontraron episodios a partir del punto indicado.")
+    exit(1)
+
+print("--------------------------------------------------")
+print(f"🔧 MODO: {MODO}")
+print(f"🧪 DRY-RUN: {'ACTIVO (no se renombra nada)' if DRY_RUN else 'DESACTIVADO (se aplican cambios)'}")
+print("--------------------------------------------------")
+
+if MODO == 1:
+    season = TARGET_SEASON
+    episode = TARGET_EPISODE_START
+
+    for e in episodios_filtrados:
+        nuevo_codigo = f"S{season:02d}E{episode:02d}"
+        nuevo_nombre = e["path"].name.replace(e["match"], nuevo_codigo)
+
+        print(f"{e['path'].name}  →  {nuevo_nombre}")
+
+        if not DRY_RUN:
+            os.rename(e["path"], e["path"].with_name(nuevo_nombre))
+
+        episode += 1
+
+elif MODO == 2:
+    temporada_actual = None
+    contador = 1
+
+    for e in episodios_filtrados:
+        if temporada_actual != e["season"]:
+            temporada_actual = e["season"]
+            contador = 1
+
+        nuevo_codigo = f"S{temporada_actual:02d}E{contador:02d}"
+        nuevo_nombre = e["path"].name.replace(e["match"], nuevo_codigo)
+
+        print(f"{e['path'].name}  →  {nuevo_nombre}")
+
+        if not DRY_RUN:
+            os.rename(e["path"], e["path"].with_name(nuevo_nombre))
+
+        contador += 1
+
+else:
+    print("❌ Modo inválido. Usa 1 o 2.")
+```
+
+</details>
+
+<Aside type="caution">
+Estos scripts renombran en sitio y no hacen copia previa. Pruébalos primero
+sobre una copia de una carpeta pequeña, sobre todo el modo 2, que depende de
+detectar bien dónde termina cada temporada.
+</Aside>
+
+## Cuándo usar cada cosa
+
+| Situación | Herramienta |
+| --- | --- |
+| El nombre del archivo está mal | [FileBot](/plex/filebot/) |
+| El nombre está bien pero falta la carpeta | `move_movie.py` / `move_serie.py` |
+| La carpeta existe pero le falta el `tmdb-id` | `rename_folder.py` |
+| La numeración de episodios está descuadrada | `rename_episodes.py` |
