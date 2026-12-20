@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.astro/
+.output/
+.vercel/
+.netlify/
+test-results/
+playwright-report/
+blob-report/
+.playwright/
+screenshots/
+.env
+.env.production
+.DS_Store
+AGENTS.md

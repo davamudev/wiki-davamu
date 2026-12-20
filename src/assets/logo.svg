@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="256 245 760 760" width="32" height="32" role="img" aria-label="Wiki">
+  <defs>
+    <linearGradient id="tinta" x1="369" y1="357" x2="903" y2="893" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f4f4f6"/>
+      <stop offset="1" stop-color="#c3c6cc"/>
+    </linearGradient>
+    <linearGradient id="codigo" x1="600" y1="551" x2="740" y2="725" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7ad8fb"/>
+      <stop offset="1" stop-color="#2160f0"/>
+    </linearGradient>
+  </defs>
+  <rect x="256" y="245" width="760" height="760" rx="200" fill="#000"/>
+  <g fill="url(#tinta)">
+    <path d="M369 357H660C790 357 903 470 903 630C903 800 810 893 680 893H414L483 808H690C780 808 830 730 830 630C830 520 760 437 670 437H446Z"/>
+    <path d="M490 490H591L450 757Q415 825 369 886V722Z"/>
+  </g>
+  <g fill="url(#codigo)">
+    <path d="M632 551Q640 554 640 564V592L594 638L640 684V712Q640 722 632 725L555 648Q547 638 555 628Z"/>
+    <path d="M700 551Q692 554 692 564V592L738 638L692 684V712Q692 722 700 725L777 648Q785 638 777 628Z"/>
+  </g>
+</svg>
