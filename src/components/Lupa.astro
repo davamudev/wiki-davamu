@@ -1,0 +1,395 @@
+---
+/**
+ * Visor de imágenes: al pulsar una captura se abre a tamaño completo.
+ *
+ * Va en un `<dialog>` porque trae gratis lo que cuesta a mano: capa superior
+ * por encima de todo sin pelear con `z-index`, foco atrapado dentro mientras
+ * está abierto y cierre con Escape.
+ *
+ * Sobre el rendimiento, que es lo que decide el diseño. La primera versión
+ * desenfocaba la página de fondo con `backdrop-filter` y hacía crecer la imagen
+ * desde su miniatura. Se veía a tirones: un `backdrop-filter` animado obliga al
+ * navegador a rasterizar el desenfoque de la página entera en cada fotograma, y
+ * encima coincidía con la decodificación de la imagen grande.
+ *
+ * Aquí el fondo es un color plano —sin desenfoque— y la imagen entra con un
+ * fundido y un cambio de escala mínimo. Las dos únicas propiedades animadas son
+ * `opacity` y `transform`, que el compositor resuelve sin repintar nada. Además
+ * la imagen se decodifica **antes** de abrir el diálogo, así que no hay un
+ * fotograma en blanco al principio.
+ *
+ * A cambio de la animación llamativa, el visor gana lo que de verdad se usa en
+ * una página con ocho capturas: pasar de una a otra sin cerrarlo.
+ */
+---
+
+<dialog class="w-lupa" aria-label="Imagen ampliada">
+	<div class="w-lupa__barra">
+		<p class="w-lupa__pie"></p>
+		<span class="w-lupa__contador" aria-hidden="true"></span>
+		<button class="w-lupa__cerrar" type="button" aria-label="Cerrar imagen">
+			<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+				<path
+					d="M18 6 6 18M6 6l12 12"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"></path>
+			</svg>
+		</button>
+	</div>
+
+	<div class="w-lupa__escena">
+		<button class="w-lupa__paso w-lupa__paso--atras" type="button" aria-label="Imagen anterior">
+			<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+				<path
+					d="M15 5 8 12l7 7"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"
+					stroke-linejoin="round"></path>
+			</svg>
+		</button>
+
+		<img class="w-lupa__img" alt="" />
+
+		<button
+			class="w-lupa__paso w-lupa__paso--adelante"
+			type="button"
+			aria-label="Imagen siguiente">
+			<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+				<path
+					d="m9 5 7 7-7 7"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"
+					stroke-linejoin="round"></path>
+			</svg>
+		</button>
+	</div>
+</dialog>
+
+<style>
+	.w-lupa {
+		border: 0;
+		padding: 0;
+		background: transparent;
+		max-inline-size: 100vw;
+		max-block-size: 100vh;
+		inline-size: 100%;
+		block-size: 100%;
+		overflow: hidden;
+		color: #f4f4f5;
+	}
+
+	.w-lupa:not([open]) {
+		display: none;
+	}
+
+	.w-lupa[open] {
+		display: grid;
+		grid-template-rows: auto 1fr;
+	}
+
+	/* Color plano, sin `backdrop-filter`: el desenfoque de la página de fondo es
+	   lo que hacía que la apertura fuera a tirones. */
+	.w-lupa::backdrop {
+		background: rgb(9 9 11 / 0.97);
+	}
+
+	.w-lupa__barra {
+		display: flex;
+		align-items: center;
+		gap: var(--w-space-3);
+		padding: var(--w-space-3) var(--w-space-4);
+		border-block-end: 1px solid rgb(255 255 255 / 0.1);
+		background: rgb(9 9 11 / 0.6);
+	}
+
+	.w-lupa__pie {
+		margin: 0;
+		flex: 1;
+		min-inline-size: 0;
+		font-size: 0.8125rem;
+		line-height: 1.4;
+		color: #d4d4d8;
+		/* Un alt largo no debe empujar a la equis fuera de la pantalla. */
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.w-lupa__contador {
+		font-size: 0.6875rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: #a1a1aa;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.w-lupa__contador:empty {
+		display: none;
+	}
+
+	/* Tres columnas en vez de flechas flotando encima de la imagen: una captura
+	   ancha las tapaba por completo y no había forma de pulsarlas. Así la imagen
+	   nunca se solapa con los controles. */
+	.w-lupa__escena {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		align-items: center;
+		justify-items: center;
+		gap: var(--w-space-3);
+		min-block-size: 0;
+		padding: var(--w-space-4);
+	}
+
+	.w-lupa__img {
+		max-inline-size: 100%;
+		max-block-size: 100%;
+		inline-size: auto;
+		block-size: auto;
+		object-fit: contain;
+		border-radius: var(--w-radius-md);
+		/* Se anuncia lo que va a cambiar para que el compositor le dé su propia
+		   capa desde el principio y no la cree a mitad de la animación. */
+		will-change: opacity, transform;
+	}
+
+	/* Un logo con fondo transparente trae la tinta de un solo color y necesita
+	   debajo la superficie para la que se dibujó, igual que en el contenido: si
+	   no, el de Pterodactyl —tinta casi blanca— se pierde sobre el fondo del
+	   visor. Las clases se copian de la imagen original al abrirla. */
+	.w-lupa__img.w-img-placa {
+		padding: var(--w-space-6);
+	}
+
+	.w-lupa__img.w-img-placa--claro {
+		background: #f4f4f5;
+	}
+
+	.w-lupa__img.w-img-placa--oscuro {
+		background: #17171a;
+	}
+
+	.w-lupa__cerrar,
+	.w-lupa__paso {
+		display: grid;
+		place-items: center;
+		border: 1px solid rgb(255 255 255 / 0.16);
+		border-radius: var(--w-radius-pill);
+		background: rgb(255 255 255 / 0.06);
+		color: inherit;
+		cursor: pointer;
+	}
+
+	.w-lupa__cerrar {
+		inline-size: 2rem;
+		block-size: 2rem;
+		flex: none;
+	}
+
+	.w-lupa__paso {
+		inline-size: 2.75rem;
+		block-size: 2.75rem;
+		flex: none;
+		background: rgb(9 9 11 / 0.7);
+	}
+
+	/* Con una sola imagen las flechas se ocultan, pero su columna se queda: si
+	   no, la imagen se descentraría respecto a la barra de arriba. */
+	.w-lupa__paso[hidden] {
+		display: block;
+		visibility: hidden;
+		pointer-events: none;
+	}
+
+	:is(.w-lupa__cerrar, .w-lupa__paso):hover {
+		background: var(--sl-color-accent);
+		border-color: var(--sl-color-accent);
+		color: #fff;
+	}
+
+	:is(.w-lupa__cerrar, .w-lupa__paso):focus-visible {
+		outline: 2px solid var(--sl-color-accent);
+		outline-offset: 2px;
+	}
+
+	/* La animación completa son dos propiedades baratas y 200 ms. Se dispara
+	   añadiendo la clase, no con `[open]`, para poder repetirla al cambiar de
+	   imagen sin cerrar el visor. */
+	@media (prefers-reduced-motion: no-preference) {
+		.w-lupa--entra .w-lupa__img {
+			animation: w-lupa-entra 0.2s ease-out;
+		}
+
+		.w-lupa--entra .w-lupa__barra {
+			animation: w-lupa-barra 0.2s ease-out;
+		}
+	}
+
+	@keyframes w-lupa-entra {
+		from {
+			opacity: 0;
+			transform: scale(0.97);
+		}
+	}
+
+	@keyframes w-lupa-barra {
+		from {
+			opacity: 0;
+		}
+	}
+
+	@media (max-width: 50rem) {
+		.w-lupa__paso {
+			inline-size: 2.25rem;
+			block-size: 2.25rem;
+		}
+
+		.w-lupa__escena {
+			padding: var(--w-space-2);
+		}
+	}
+</style>
+
+<style is:global>
+	/* El botón no debe cambiar cómo se ve la imagen: solo la hace pulsable. */
+	.sl-markdown-content .w-ampliable {
+		display: block;
+		inline-size: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		cursor: zoom-in;
+	}
+
+	.sl-markdown-content .w-ampliable:focus-visible {
+		outline: 2px solid var(--sl-color-accent);
+		outline-offset: 3px;
+		border-radius: var(--w-radius-md);
+	}
+</style>
+
+<script is:inline>
+	;(() => {
+		const visor = document.querySelector('.w-lupa')
+		if (!visor || typeof visor.showModal !== 'function') return
+
+		const grande = visor.querySelector('.w-lupa__img')
+		const pie = visor.querySelector('.w-lupa__pie')
+		const contador = visor.querySelector('.w-lupa__contador')
+		const cerrar = visor.querySelector('.w-lupa__cerrar')
+		const atras = visor.querySelector('.w-lupa__paso--atras')
+		const adelante = visor.querySelector('.w-lupa__paso--adelante')
+		const contenido = document.querySelector('.sl-markdown-content')
+		if (!contenido) return
+
+		/** Todas las imágenes ampliables de la página, en orden de aparición. */
+		const galeria = []
+		let indice = 0
+
+		const sinMovimiento = () =>
+			window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+		/**
+		 * Vuelca una imagen de la galería en el visor.
+		 *
+		 * `decode()` espera a que el mapa de píxeles esté listo antes de que la
+		 * imagen se pinte: sin eso, al abrir una captura pesada se veía un hueco
+		 * durante uno o dos fotogramas. Si falla —formato roto, o el navegador no
+		 * lo implementa— se sigue igual, solo sin esa garantía.
+		 */
+		const mostrar = async (n) => {
+			indice = (n + galeria.length) % galeria.length
+			const img = galeria[indice]
+
+			grande.src = img.currentSrc || img.src
+			grande.alt = img.alt || ''
+			pie.textContent = img.alt || ''
+			contador.textContent = galeria.length > 1 ? `${indice + 1} / ${galeria.length}` : ''
+
+			// La placa de color viaja con la imagen: un logo de tinta clara sin
+			// ella se vuelve invisible. Se quitan solo las clases de placa de la
+			// vez anterior; reasignar `className` entero se llevaba por delante
+			// la clase de scoping que pone Astro, y con ella todo el CSS.
+			for (const clase of [...grande.classList]) {
+				if (clase.startsWith('w-img-placa')) grande.classList.remove(clase)
+			}
+			for (const clase of img.classList) {
+				if (clase.startsWith('w-img-placa')) grande.classList.add(clase)
+			}
+
+			const hayVarias = galeria.length > 1
+			atras.hidden = !hayVarias
+			adelante.hidden = !hayVarias
+
+			try {
+				await grande.decode()
+			} catch {
+				/* da igual: se pinta cuando pueda */
+			}
+
+			if (sinMovimiento()) return
+			// Reiniciar la animación: quitar la clase, forzar un reflujo y
+			// volver a ponerla. Sin el reflujo el navegador agrupa los dos
+			// cambios y no la repite al pasar de imagen.
+			visor.classList.remove('w-lupa--entra')
+			void visor.offsetWidth
+			visor.classList.add('w-lupa--entra')
+		}
+
+		for (const img of contenido.querySelectorAll('img')) {
+			// Una imagen que ya es enlace se deja como está: el enlace manda.
+			if (img.closest('a') || img.closest('.w-ampliable')) continue
+
+			const boton = document.createElement('button')
+			boton.type = 'button'
+			boton.className = 'w-ampliable'
+			boton.setAttribute('aria-label', `Ampliar imagen: ${img.alt || 'sin descripción'}`)
+			img.parentNode.insertBefore(boton, img)
+			boton.appendChild(img)
+
+			const posicion = galeria.push(img) - 1
+			boton.addEventListener('click', async () => {
+				await mostrar(posicion)
+				if (!visor.open) visor.showModal()
+			})
+		}
+
+		if (!galeria.length) return
+
+		cerrar.addEventListener('click', () => visor.close())
+		atras.addEventListener('click', () => mostrar(indice - 1))
+		adelante.addEventListener('click', () => mostrar(indice + 1))
+
+		// Pulsar fuera de la imagen cierra. El `<dialog>` ocupa toda la pantalla,
+		// así que el clic en el fondo llega al propio dialog, no al backdrop.
+		visor.addEventListener('click', (evento) => {
+			if (evento.target.closest('.w-lupa__img, .w-lupa__barra, .w-lupa__paso')) return
+			visor.close()
+		})
+
+		visor.addEventListener('keydown', (evento) => {
+			if (galeria.length < 2) return
+			if (evento.key === 'ArrowRight') {
+				evento.preventDefault()
+				mostrar(indice + 1)
+			} else if (evento.key === 'ArrowLeft') {
+				evento.preventDefault()
+				mostrar(indice - 1)
+			}
+		})
+
+		// Soltar la imagen al cerrar: si no, una captura grande se queda en
+		// memoria y además reaparece un instante al volver a abrir el visor.
+		visor.addEventListener('close', () => {
+			grande.removeAttribute('src')
+			pie.textContent = ''
+			contador.textContent = ''
+			visor.classList.remove('w-lupa--entra')
+		})
+	})()
+</script>
